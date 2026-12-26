@@ -1936,6 +1936,57 @@ TEST(crop_gpu, dynamic_input_padding_varaidic_split) {
     check_output(1, outputs.at("variadic_split.out1"));
 }
 
+// Both crops have the same input and output layouts, and the blocked format has only static kernels, which contain the offset
+TEST(crop_gpu, dynamic_variadic_split_blocked_format_same_layouts_other_offset) {
+    auto& engine = get_test_engine();
+
+    const int64_t axis = 1;
+    const int64_t features = 80;
+    const int64_t size = 2;
+    const std::vector<std::vector<int64_t>> lengths = {{16, 32, 32}, {32, 32, 16}};
+
+    auto input_mem = engine.allocate_memory(layout{ov::PartialShape{1, features, size, size}, data_types::f32, format::bfyx});
+    std::vector<float> input_values(features * size * size);
+    std::iota(input_values.begin(), input_values.end(), 0.0f);
+    set_values(input_mem, input_values);
+    auto axis_mem = engine.allocate_memory({{}, data_types::i64, format::bfyx});
+    set_values<int64_t>(axis_mem, {axis});
+
+    topology topology;
+    topology.add(input_layout("input", layout{ov::PartialShape{1, features, -1, -1}, data_types::f32, format::bfyx}));
+    topology.add(data("axis", axis_mem));
+    topology.add(reorder("blocked", input_info("input"), format::b_fs_yx_fsv16, data_types::f16));
+    for (size_t i = 0; i < lengths.size(); ++i) {
+        const auto id = std::to_string(i);
+        auto lengths_mem = engine.allocate_memory({ov::PartialShape{3}, data_types::i64, format::bfyx});
+        set_values(lengths_mem, lengths[i]);
+        topology.add(data("lengths" + id, lengths_mem));
+        const std::vector<input_info> crop_inputs = {input_info("blocked"), input_info("axis"), input_info("lengths" + id)};
+        topology.add(crop("crop" + id, crop_inputs, tensor(1), tensor(0), cldnn::crop_ngraph_op_mode::variadic_split, 1, axis));
+        topology.add(reorder("output" + id, input_info("crop" + id), format::bfyx, data_types::f32));
+    }
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(false));
+    network network(engine, topology, config);
+    network.set_input_data("input", input_mem);
+    auto outputs = network.execute();
+
+    for (size_t i = 0; i < lengths.size(); ++i) {
+        const auto id = std::to_string(i);
+        const auto crop_primitive = network.get_primitive("crop" + id);
+        ASSERT_FALSE(crop_primitive->can_be_optimized());
+        ASSERT_EQ(crop_primitive->get_output_layout().format, format::b_fs_yx_fsv16);
+        auto output = outputs.at("output" + id).get_memory();
+        ASSERT_EQ(output->get_layout().get_partial_shape(), ov::PartialShape({1, lengths[i][1], size, size}));
+        cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output, get_test_stream());
+        for (int64_t j = 0; j < lengths[i][1] * size * size; ++j) {
+            ASSERT_EQ(output_ptr[j], input_values[lengths[i][0] * size * size + j]) << "crop " << i << ", j=" << j;
+        }
+    }
+}
+
 TEST(crop_gpu, static_split_batch) {
     auto& engine = get_test_engine();
 
