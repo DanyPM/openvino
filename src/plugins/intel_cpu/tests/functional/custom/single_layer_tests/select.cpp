@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <thread>
+
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "utils/fusing_test_utils.hpp"
 #include "openvino/op/select.hpp"
+#include "openvino/runtime/intel_cpu/properties.hpp"
 
 #if defined(OPENVINO_ARCH_RISCV64)
 #    include "nodes/kernels/riscv64/cpu_isa_traits.hpp"
@@ -102,6 +105,30 @@ TEST_P(SelectLayerCPUTest, CompareWithRefs) {
     CheckPluginRelatedResults(compiledModel, std::set<std::string>{"Eltwise", "Subgraph"});
 }
 
+// Runs Select with denormals treated as zero
+class SelectDenormalsAsZeroCPUTest : public SelectLayerCPUTest {
+protected:
+    void SetUp() override {
+        SelectLayerCPUTest::SetUp();
+        // The inference runs on the calling thread, with one thread per stream: the threads of a reused executor may
+        // have another denormals mode
+        const ov::AnyMap properties = {ov::intel_cpu::denormals_optimization(true),
+                                       ov::intel_cpu::multi_app_thread_sync_execution(true),
+                                       ov::hint::enable_cpu_pinning(false),
+                                       ov::num_streams(4),
+                                       ov::inference_num_threads(4)};
+        configuration.insert(properties.begin(), properties.end());
+    }
+};
+
+TEST_P(SelectDenormalsAsZeroCPUTest, CompareWithRefs) {
+    // compile_model() changes the denormals mode of the calling thread and does not restore it
+    std::thread([&] {
+        run();
+    }).join();
+    CheckPluginRelatedResults(compiledModel, std::set<std::string>{"Eltwise", "Subgraph"});
+}
+
 const std::vector<ElementType> precisions = {ElementType::f32, ElementType::i32, ElementType::bf16, ElementType::i8};
 
 const std::vector<fusingSpecificParams> fusingParamsSet{
@@ -174,6 +201,14 @@ const auto noneCases = ::testing::Combine(::testing::ValuesIn(inShapesDynamicNon
 INSTANTIATE_TEST_SUITE_P(smoke_CompareWithRefsNone_dynamic,
                          SelectLayerCPUTest,
                          noneCases,
+                         SelectLayerCPUTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_CompareWithRefsNone_dynamic,
+                         SelectDenormalsAsZeroCPUTest,
+                         ::testing::Combine(::testing::ValuesIn(inShapesDynamicNone),
+                                            ::testing::Values(ElementType::i32, ElementType::f32),
+                                            ::testing::Values(ov::op::AutoBroadcastType::NONE),
+                                            ::testing::Values(emptyFusingSpec)),
                          SelectLayerCPUTest::getTestCaseName);
 
 }  // namespace test

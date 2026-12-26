@@ -2968,11 +2968,21 @@ void jit_select_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs,
     auto vmm_src1 = Vmm(in_vec_idxs[2]);
     auto vmm_dst = Vmm(out_vec_idxs[0]);
 
+    // An integer 1 has the bits of a denormal float, which a float comparison treats as zero when the DAZ flag is set.
+    auto condition_to_mask = [&](const Vmm& vmm_zero) {
+        h->uni_vpxor(vmm_zero, vmm_zero, vmm_zero);
+        if (exec_prc_ == ov::element::i32) {
+            h->uni_vpcmpeqd(vmm_cond, vmm_cond, vmm_zero);
+            h->uni_vpcmpeqd(vmm_cond, vmm_cond, vmm_zero);
+        } else {
+            h->uni_vcmpps(vmm_cond, vmm_cond, vmm_zero, 0x4);
+        }
+    };
+
     if (isa == x64::sse41) {
         auto vmm_mask = Vmm(aux_vec_idxs[0]);
         auto vmm_zero = Vmm(aux_vec_idxs[1]);
-        h->uni_vpxor(vmm_zero, vmm_zero, vmm_zero);
-        h->uni_vcmpps(vmm_cond, vmm_cond, vmm_zero, 0x4);
+        condition_to_mask(vmm_zero);
         if (vmm_mask.getIdx() != vmm_cond.getIdx()) {
             h->uni_vmovups(vmm_mask, vmm_cond);
         }
@@ -2982,8 +2992,7 @@ void jit_select_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs,
         h->uni_vblendvps(vmm_dst, vmm_dst, vmm_src0, vmm_mask);
     } else if (isa == x64::avx2) {
         auto vmm_zero = Vmm(aux_vec_idxs[0]);
-        h->uni_vpxor(vmm_zero, vmm_zero, vmm_zero);
-        h->uni_vcmpps(vmm_cond, vmm_cond, vmm_zero, 0x4);
+        condition_to_mask(vmm_zero);
         h->uni_vblendvps(vmm_dst, vmm_src1, vmm_src0, vmm_cond);
     } else {
         h->vptestmd(k_mask, vmm_cond, vmm_cond);
