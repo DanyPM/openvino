@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
+#include <map>
 #include <string>
 #include <vector>
 #include <cmath>
@@ -635,6 +636,74 @@ TEST(cm_vlsdpa_gpu_test, mixed_input_runtime_pitches_headsize_param) {
 
     for (const auto& test_case : cases) {
         run_mixed_pitch_case(test_case);
+    }
+}
+
+// One network runs limits that differ in values but not in shape, and has to match a network that sees only the current limits.
+TEST(cm_vlsdpa_gpu_test, new_cu_seqlens_values_same_shape) {
+    if (!cm_vlsdpa_gpu_test::check_vlsdpa_available())
+        GTEST_SKIP();
+
+    auto& engine = get_test_engine();
+    tests::random_generator rg(GET_SUITE_NAME);
+
+    const int32_t H = 2;
+    const int32_t S = 64;
+    const std::vector<int64_t> order = {1, 0, 2};
+    const std::vector<primitive_id> qkv_ids = {"q", "k", "v"};
+
+    topology topo;
+    for (const auto& id : qkv_ids) {
+        topo.add(input_layout(id, layout{ov::PartialShape{-1, H, S}, data_types::f16, format::bfyx}));
+    }
+    topo.add(input_layout("cu_seqlens", layout{ov::PartialShape{-1}, data_types::i32, format::bfyx}));
+    topo.add(vl_sdpa("vlsdpa", {input_info("q"), input_info("k"), input_info("v"), input_info("cu_seqlens")}, order, order, order, order));
+    topo.add(reorder("result", input_info("vlsdpa"), format::bfyx, data_types::f16));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    const std::vector<std::vector<std::vector<int32_t>>> limits_sequences = {
+        // The longest segment sets the work-group size.
+        {{0, 16, 32}, {0, 8, 32}, {0, 16, 32}},
+        // Segments of more than 16 query steps are split over several work-groups. The step has 8 or 16 tokens, depending on the architecture.
+        {{0, 128, 256}, {0, 16, 256}, {0, 128, 256}},
+        {{0, 256, 512}, {0, 64, 512}, {0, 256, 512}},
+        // The number of work-groups changes.
+        {{0, 1024, 2048}, {0, 1008, 2048}, {0, 1024, 2048}},
+    };
+
+    for (const auto& limits_sequence : limits_sequences) {
+        network reused_network(engine, topo, config);
+        for (const auto& limits : limits_sequence) {
+            SCOPED_TRACE("limits " + vec2str<int32_t>(limits));
+
+            std::map<primitive_id, memory::ptr> inputs;
+            for (const auto& id : qkv_ids) {
+                inputs[id] = engine.allocate_memory(layout{ov::PartialShape{limits.back(), H, S}, data_types::f16, format::bfyx});
+                set_values(inputs[id], rg.generate_random_1d<ov::float16>(inputs[id]->count(), -1.0f, 1.0f));
+            }
+            inputs["cu_seqlens"] = engine.allocate_memory(layout{ov::PartialShape{static_cast<int64_t>(limits.size())}, data_types::i32, format::bfyx});
+            set_values(inputs["cu_seqlens"], limits);
+
+            const auto run = [&](network& net) {
+                for (const auto& [id, mem] : inputs) {
+                    net.set_input_data(id, mem);
+                }
+                return net.execute().at("result").get_memory();
+            };
+
+            network new_network(engine, topo, config);
+            const auto expected_mem = run(new_network);
+            const auto actual_mem = run(reused_network);
+
+            mem_lock<ov::float16, mem_lock_type::read> expected(expected_mem, get_test_stream());
+            mem_lock<ov::float16, mem_lock_type::read> actual(actual_mem, get_test_stream());
+            ASSERT_EQ(actual.size(), expected.size());
+            for (size_t i = 0; i < expected.size(); i++) {
+                ASSERT_NEAR(static_cast<float>(actual[i]), static_cast<float>(expected[i]), 1e-2f) << "i=" << i;
+            }
+        }
     }
 }
 

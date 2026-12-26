@@ -248,6 +248,15 @@ public:
     [[nodiscard]] std::unique_ptr<primitive_impl> clone() const override {
         return make_deep_copy<VLSDPAOptImpl>(this);
     }
+
+    // The work groups and the need_wg_mapping scalar depend on the values of cu_seqlens, which can change while all shapes stay the same.
+    void update_rt_params(const primitive_inst& instance) override {
+        PrimitiveImplCM::update_rt_params(instance);
+        for (auto& stage : _stages) {
+            stage->kd.need_dispatch_data_update = true;
+            stage->kd.need_args_update = true;
+        }
+    }
 };
 
 }  // namespace
