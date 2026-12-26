@@ -11,11 +11,14 @@
 
 #include <intel_gpu/primitives/activation.hpp>
 #include <intel_gpu/primitives/assign.hpp>
+#include <intel_gpu/primitives/concatenation.hpp>
 #include <intel_gpu/primitives/data.hpp>
 #include <intel_gpu/primitives/eltwise.hpp>
 #include <intel_gpu/primitives/fully_connected.hpp>
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/read_value.hpp>
+#include <intel_gpu/primitives/reorder.hpp>
+#include <intel_gpu/primitives/reshape.hpp>
 
 using namespace cldnn;
 using namespace ov::intel_gpu;
@@ -330,7 +333,8 @@ void test_variables_are_preserved_across_inferences(bool is_caching_test) {
     network->set_input_data("input_1", input_1);
     network->set_input_data("input_2", input_2);
 
-    // set variables with assign on 1st inference, read with read_values on 2nd one
+    // v1 and v2 are set on the 1st inference, their sum is assigned to v_result on the 2nd one and read on the 3rd one
+    network->execute();
     network->execute();
     const auto outputs = network->execute();
     const auto output = outputs.at("read_result").get_memory();
@@ -601,3 +605,186 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                          [](const ::testing::TestParamInfo<QueueTypes>& info) {
                              return info.param == QueueTypes::in_order ? std::string("in_order") : std::string("out_of_order");
                          });
+
+enum class state_reader { direct, after_reshape, before_concat, other_variable, network_output, network_output_and_new_state };
+
+using variable_replaced_state_params = std::tuple<QueueTypes, bool, state_reader>;  // queue, dynamic shapes, how the state is read
+
+struct variable_replaced_state_test : public ::testing::TestWithParam<variable_replaced_state_params> {};
+
+// The new state depends only on the input, so no edge of the graph orders the assign after the reader of the previous state.
+// The two nodes between the input and the reader give the assign an earlier place than the reader in both processing orders, DFS and BFS.
+TEST_P(variable_replaced_state_test, reader_gets_previous_state) {
+    const auto& [queue_type, is_dynamic, reader_type] = GetParam();
+    // The variables have to belong to the engine of the network
+    auto context = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{get_test_engine().get_device()});
+    auto& engine = context->get_engine();
+    const ov::PartialShape shape{1, 3, 1, 4};
+    const layout state_layout{is_dynamic ? ov::PartialShape{1, -1, 1, 4} : shape, data_types::f32, format::bfyx};
+    const bool two_variables = reader_type == state_reader::other_variable;
+    const bool is_new_state_returned = reader_type == state_reader::network_output_and_new_state;
+    const bool is_returned = reader_type == state_reader::network_output || is_new_state_returned;
+
+    const layout initial_layout{shape, data_types::f32, format::bfyx};
+    const auto count = initial_layout.count();
+    auto initial_state = engine.allocate_memory(initial_layout);
+    set_values(initial_state, std::vector<float>(count, 0.f));
+
+    topology topology;
+    topology.add(input_layout("input", state_layout));
+    // With an initial value, as in exported models, the reorder of the returned state can be skipped: the output is then the memory of read_value
+    topology.add(data("initial_state", initial_state));
+    topology.add(read_value{"read_value", {input_info("initial_state")}, "v0", {state_layout}});
+    topology.add(activation("new_state", input_info("input"), activation_func::negative));
+    topology.add(assign{"assign", {input_info("new_state")}, "v0", state_layout});
+    std::string state_view = "read_value";
+    if (reader_type == state_reader::after_reshape || two_variables) {
+        topology.add(reshape("reshape", input_info("read_value"), false, {1, 3, 1, 4}, state_layout.get_partial_shape()));
+        state_view = "reshape";
+    }
+    if (two_variables) {
+        // v1 receives the previous state of v0, and the reader gets the previous state of v1
+        topology.add(read_value{"read_value_1", {}, "v1", {state_layout}});
+        topology.add(assign{"assign_1", {input_info(state_view)}, "v1", state_layout});
+        state_view = "read_value_1";
+    }
+    topology.add(activation("branch_1", input_info("input"), activation_func::square));
+    topology.add(activation("branch_2", input_info("branch_1"), activation_func::negative));
+    if (!is_returned) {
+        topology.add(eltwise("reader", {input_info(state_view), input_info("branch_2")}, eltwise_mode::sum));
+    }
+    if (reader_type == state_reader::before_concat) {
+        topology.add(eltwise("other", {input_info("input"), input_info("branch_2")}, eltwise_mode::sum));
+        topology.add(concatenation("concat", {input_info("reader"), input_info("other")}, 1));
+        topology.add(reorder("output", input_info("concat"), format::bfyx, data_types::f32));
+    } else {
+        topology.add(reorder("output", input_info(is_returned ? state_view : "reader"), format::bfyx, data_types::f32));
+    }
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::queue_type(queue_type));
+    if (queue_type == QueueTypes::out_of_order) {
+        // oneDNN needs an in-order queue
+        config.set_user_property({ov::intel_gpu::use_onednn(false)}, ov::OptionVisibility::RELEASE_INTERNAL);
+    }
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    // Outputs are neither fused nor removed
+    std::vector<std::string> outputs{"branch_1", "branch_2", "output", "assign"};
+    if (two_variables) {
+        outputs.push_back("assign_1");
+    }
+    if (is_new_state_returned) {
+        topology.add(reorder("new_state_output", input_info("assign"), format::bfyx, data_types::f32));
+        outputs.push_back("new_state_output");
+    }
+    config.set_property(ov::intel_gpu::custom_outputs(outputs));
+    network network(engine, topology, config);
+    ASSERT_EQ(network.get_stream().get_queue_type(), queue_type);
+
+    const std::vector<std::string> variable_ids = two_variables ? std::vector<std::string>{"v0", "v1"} : std::vector<std::string>{"v0"};
+    for (const auto& id : variable_ids) {
+        auto variable = std::make_shared<VariableState>(VariableStateInfo{id, state_layout}, context, network.get_shape_predictor());
+        variable->set_layout(initial_layout);
+        network.set_variable(id, variable);
+    }
+
+    auto input = engine.allocate_memory(initial_layout);
+    const size_t delay = two_variables ? 2 : 1;
+    std::vector<std::vector<float>> states(delay, std::vector<float>(count, 0.f));
+    for (size_t inference = 0; inference < 5; ++inference) {
+        std::vector<float> values(count);
+        std::vector<float> new_state(count);
+        for (size_t i = 0; i < count; ++i) {
+            values[i] = static_cast<float>(i + 10 * (inference + 1));
+            new_state[i] = -values[i];
+        }
+        set_values(input, values);
+        network.set_input_data("input", input);
+        const auto output = network.execute().at("output").get_memory();
+        const mem_lock<float, mem_lock_type::read> output_ptr(output, network.get_stream());
+        ASSERT_GE(output_ptr.size(), count);
+        for (size_t i = 0; i < count; ++i) {
+            const auto expected = states[inference][i] - (is_returned ? 0.f : values[i] * values[i]);
+            ASSERT_EQ(output_ptr[i], expected) << "element " << i << ", inference " << inference;
+        }
+        states.push_back(new_state);
+    }
+}
+
+static std::string get_test_name(const ::testing::TestParamInfo<variable_replaced_state_params>& info) {
+    const auto& [queue_type, is_dynamic, reader_type] = info.param;
+    const std::vector<std::string> readers{"direct", "after_reshape", "before_concat", "other_variable", "network_output", "network_output_and_new_state"};
+    return std::string(queue_type == QueueTypes::in_order ? "in_order_" : "out_of_order_") + (is_dynamic ? "dynamic_" : "static_") +
+           readers.at(static_cast<size_t>(reader_type));
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         variable_replaced_state_test,
+                         ::testing::Combine(::testing::Values(QueueTypes::in_order, QueueTypes::out_of_order),
+                                            ::testing::Bool(),
+                                            ::testing::Values(state_reader::direct,
+                                                              state_reader::after_reshape,
+                                                              state_reader::before_concat,
+                                                              state_reader::other_variable,
+                                                              state_reader::network_output)),
+                         get_test_name);
+
+// With static shapes, a primitive cannot read the output of an assign
+INSTANTIATE_TEST_SUITE_P(smoke_new_state_returned,
+                         variable_replaced_state_test,
+                         ::testing::Combine(::testing::Values(QueueTypes::in_order, QueueTypes::out_of_order),
+                                            ::testing::Values(true),
+                                            ::testing::Values(state_reader::network_output_and_new_state)),
+                         get_test_name);
+
+struct variable_exchanged_states_test : public ::testing::TestWithParam<bool> {};
+
+// Each variable receives the previous state of the other one: no order of the two assigns is valid without a copy.
+TEST_P(variable_exchanged_states_test, states_alternate) {
+    const bool is_dynamic = GetParam();
+    auto context = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{get_test_engine().get_device()});
+    auto& engine = context->get_engine();
+    const ov::PartialShape shape{1, 3, 1, 4};
+    const layout static_layout{shape, data_types::f32, format::bfyx};
+    const layout state_layout{is_dynamic ? ov::PartialShape{1, -1, 1, 4} : shape, data_types::f32, format::bfyx};
+
+    topology topology;
+    topology.add(input_layout("input", state_layout));
+    for (const std::string id : {"0", "1"}) {
+        topology.add(read_value{"read_" + id, {}, "v" + id, {state_layout}});
+        topology.add(reshape("view_" + id, input_info("read_" + id), false, {1, 3, 1, 4}, state_layout.get_partial_shape()));
+    }
+    topology.add(assign{"assign_0", {input_info("view_1")}, "v0", state_layout});
+    topology.add(assign{"assign_1", {input_info("view_0")}, "v1", state_layout});
+    topology.add(eltwise("output", {input_info("view_0"), input_info("input")}, eltwise_mode::sum));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network network(engine, topology, config);
+
+    const auto count = static_layout.count();
+    for (const std::string id : {"0", "1"}) {
+        auto variable = std::make_shared<VariableState>(VariableStateInfo{"v" + id, state_layout}, context, network.get_shape_predictor());
+        variable->set_layout(static_layout);
+        set_values(variable->get_memory(), std::vector<float>(count, id == "0" ? 1.f : 2.f));
+        variable->set();
+        network.set_variable("v" + id, variable);
+    }
+
+    auto input = engine.allocate_memory(static_layout);
+    set_values(input, std::vector<float>(count, 10.f));
+    for (size_t inference = 0; inference < 4; ++inference) {
+        network.set_input_data("input", input);
+        const auto output = network.execute().at("output").get_memory();
+        const mem_lock<float, mem_lock_type::read> output_ptr(output, network.get_stream());
+        for (size_t i = 0; i < count; ++i) {
+            ASSERT_EQ(output_ptr[i], inference % 2 == 0 ? 11.f : 12.f) << "element " << i << ", inference " << inference;
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke, variable_exchanged_states_test, ::testing::Bool(), [](const ::testing::TestParamInfo<bool>& info) {
+    return std::string(info.param ? "dynamic" : "static");
+});

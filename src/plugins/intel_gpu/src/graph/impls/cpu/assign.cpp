@@ -62,6 +62,8 @@ struct assign_impl : public typed_primitive_impl<assign> {
         const bool in_order = stream.get_queue_type() == QueueTypes::in_order;
         if (!in_order) {
             stream.wait_for_events(events);
+            // The kernels which read the previous state from the variable are not dependencies of this primitive
+            stream.finish();
         }
 
         const auto ev_set_memory = variable.get_memory()->copy_from(stream, instance.input_memory(), 0, 0, variable.get_layout().bytes_count(), !in_order);
