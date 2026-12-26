@@ -703,7 +703,14 @@ void primitive_inst::update_shape() {
 
     _impl_params->memory_deps = memory_deps;
 
+    const auto prev_input_offsets = _impl_params->input_offsets;
     auto new_layouts = get_node().type()->calc_output_layouts(*_node, *_impl_params);
+    // calc_output_layouts() of crop also updates input_offsets. With runtime split lengths, the offset can change while all layouts
+    // stay the same, and the dispatch data that holds it is updated only when SHAPE_CHANGED is set.
+    if (_impl_params->input_offsets != prev_input_offsets) {
+        set_flag(ExecutionFlags::SHAPE_CHANGED);
+    }
+
     for (size_t idx = 0; idx != new_layouts.size(); ++idx) {
         auto& new_layout = new_layouts[idx];
         auto new_pshape = new_layout.get_partial_shape();

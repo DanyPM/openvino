@@ -1936,6 +1936,56 @@ TEST(crop_gpu, dynamic_input_padding_varaidic_split) {
     check_output(1, outputs.at("variadic_split.out1"));
 }
 
+// The middle output keeps its length while its start moves, for a constant input shape.
+TEST(crop_gpu, dynamic_variadic_split_runtime_lengths_same_shape_new_offset) {
+    auto& engine = get_test_engine();
+
+    const int64_t axis = 0;
+    const int64_t x_size = 16;
+    const auto input_dyn_layout = layout{ov::PartialShape{-1, x_size}, data_types::f32, format::bfyx};
+    const auto lengths_layout = layout{ov::PartialShape{3}, data_types::i64, format::bfyx};
+
+    auto axis_mem = engine.allocate_memory({{}, data_types::i64, format::bfyx});
+    set_values<int64_t>(axis_mem, {axis});
+
+    const auto op_mode = cldnn::crop_ngraph_op_mode::variadic_split;
+    const std::vector<input_info> crop_inputs = {input_info("input"), input_info("axis"), input_info("splits_length")};
+    topology topology;
+    topology.add(input_layout("input", input_dyn_layout));
+    topology.add(input_layout("splits_length", lengths_layout));
+    topology.add(data("axis", axis_mem));
+    topology.add(crop("crop", crop_inputs, tensor(1), tensor(0), op_mode, 1, axis));
+    topology.add(reorder("output", input_info("crop"), format::bfyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network network(engine, topology, config);
+    ASSERT_FALSE(network.get_primitive("crop")->can_be_optimized());
+
+    const std::vector<std::vector<int64_t>> lengths_per_inference = {{0, 1, 1}, {1, 1, 0}, {0, 1, 1}, {3, 2, 0}, {0, 2, 3}, {1, 2, 2}};
+    for (const auto& lengths : lengths_per_inference) {
+        const auto rows = std::accumulate(lengths.begin(), lengths.end(), int64_t{0});
+        std::vector<float> input_values(rows * x_size);
+        std::iota(input_values.begin(), input_values.end(), 0.0f);
+
+        auto input_mem = engine.allocate_memory(layout{ov::PartialShape{rows, x_size}, data_types::f32, format::bfyx});
+        auto lengths_mem = engine.allocate_memory(lengths_layout);
+        set_values(input_mem, input_values);
+        set_values(lengths_mem, lengths);
+        network.set_input_data("input", input_mem);
+        network.set_input_data("splits_length", lengths_mem);
+
+        auto output = network.execute().at("output").get_memory();
+        ASSERT_EQ(output->get_layout().get_partial_shape(), ov::PartialShape({lengths[1], x_size}));
+        cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output, get_test_stream());
+        for (int64_t i = 0; i < lengths[1] * x_size; ++i) {
+            ASSERT_EQ(output_ptr[i], input_values[lengths[0] * x_size + i])
+                << "lengths " << lengths[0] << "," << lengths[1] << "," << lengths[2] << ", i=" << i;
+        }
+    }
+}
+
 TEST(crop_gpu, static_split_batch) {
     auto& engine = get_test_engine();
 
