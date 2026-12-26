@@ -78,6 +78,11 @@ KVCacheFusionMatcher::KVCacheFusionMatcher() {
         }
 
         const auto& pattern_map = m.get_pattern_value_map();
+        // A cache reordered by beam_idx is indirect, and kv_cache can drop no element of an indirect cache.
+        // The Slice pattern is still fused in this case, for models which pass the full length of the past.
+        if (pattern_map.count(gather_past) > 0 && pattern_map.count(trim_past2) > 0) {
+            return false;
+        }
         auto concat_node = ov::as_type_ptr<ov::op::v0::Concat>(pattern_map.at(concat).get_node_shared_ptr());
 
         auto past_node = ov::as_type_ptr<ov::op::v6::ReadValue>(pattern_map.at(past).get_node_shared_ptr());
@@ -108,7 +113,6 @@ KVCacheFusionMatcher::KVCacheFusionMatcher() {
                                                         : std::make_shared<ov::intel_gpu::op::ReadValue>(variable);
         new_read_value_node->set_friendly_name(past_node->get_friendly_name());
         ov::copy_runtime_info(past_node, new_read_value_node);
-        ov::replace_node(past_node, new_read_value_node);
 
         const bool has_beam_idx = pattern_map.count(gather_past) > 0;
         const bool has_update_kv = pattern_map.count(update_kv) > 0;
@@ -150,13 +154,12 @@ KVCacheFusionMatcher::KVCacheFusionMatcher() {
                 if (static_cast<size_t>(std::count(begin_mask.begin(), begin_mask.end(), 1)) != (begin_mask.size() - 1) || begin_mask.back() != 0) {
                     return false;
                 }
-                // slice start and stride should be all 1
+                // begin_mask ignores the start of every dim but the last one, which should start at 0
                 const auto slice_start = ov::as_type_ptr<ov::op::v0::Constant>(pattern_map.at(start).get_node_shared_ptr());
-                if (const auto start_data = slice_start->cast_vector<int64_t>(); std::any_of(start_data.begin(), start_data.end(), [](const auto val) {
-                        return val != 1;
-                    })) {
+                if (const auto start_data = slice_start->cast_vector<int64_t>(); start_data.size() != begin_mask.size() || start_data.back() != 0) {
                     return false;
                 }
+                // stride should be all 1
                 const auto slice_stride = ov::as_type_ptr<ov::op::v0::Constant>(pattern_map.at(stride).get_node_shared_ptr());
                 if (const auto stride_data = slice_stride->cast_vector<int64_t>(); std::any_of(stride_data.begin(), stride_data.end(), [](const auto val) {
                         return val != 1;
@@ -167,9 +170,10 @@ KVCacheFusionMatcher::KVCacheFusionMatcher() {
                 if (begin_mask.size() != *target_concat_axis + 1) {
                     return false;
                 }
-                const auto slice_axis = ov::op::v0::Constant::create(element::i64, Shape{1}, {concat_axis});
+                const auto slice_axis = ov::op::v0::Constant::create(element::i64, Shape{1}, {*target_concat_axis});
                 const auto gather_axis = ov::op::v0::Constant::create(element::i64, Shape{1}, {0});
                 past_seq_len_node = std::make_shared<ov::op::v8::Gather>(past_seq_len_node, slice_axis, gather_axis);
+                ov::copy_runtime_info(strided_slice, past_seq_len_node);
             } else {
                 // slice start should be 0 and step should be 1
                 const auto slice_start = ov::as_type_ptr<ov::op::v0::Constant>(pattern_map.at(start).get_node_shared_ptr());
@@ -188,6 +192,8 @@ KVCacheFusionMatcher::KVCacheFusionMatcher() {
                 }
             }
         }
+
+        ov::replace_node(past_node, new_read_value_node);
 
         const auto input0 = has_beam_idx ? pattern_map.at(gather_past).get_node_shared_ptr() : new_read_value_node;
         if (has_update_kv) {

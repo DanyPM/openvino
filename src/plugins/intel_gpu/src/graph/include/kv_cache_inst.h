@@ -82,7 +82,17 @@ public:
         }
         const size_t total_elements = target_layout.count();
         const int64_t concat_axis_size = target_layout.get_shape()[sequence_axis];
-        const int64_t sequence_element_size = total_elements / concat_axis_size;
+        // The sequence can be empty, so its axis is left out of the product
+        int64_t sequence_element_size = 1;
+        const auto& target_shape = target_layout.get_shape();
+        for (size_t i = 0; i < target_shape.size(); ++i) {
+            if (static_cast<int64_t>(i) != sequence_axis) {
+                sequence_element_size *= static_cast<int64_t>(target_shape[i]);
+            }
+        }
+        if (sequence_element_size == 0) {
+            return 0;
+        }
         const int64_t max_sequence_elements = buffer_size / sequence_element_size;
         auto max_pad = std::max<int64_t>(max_sequence_elements - concat_axis_size, 0);
         auto target_layout_name = (!target_name.empty()) ? target_name : "target_layout";

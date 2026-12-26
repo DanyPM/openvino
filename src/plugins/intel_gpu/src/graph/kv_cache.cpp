@@ -8,6 +8,7 @@
 #include "intel_gpu/plugin/multi_tensor_variable_state.hpp"
 #include "kv_cache_inst.h"
 #include "primitive_type_base.h"
+#include <algorithm>
 #include <sstream>
 #include <json_object.h>
 #include "utils.hpp"
@@ -51,10 +52,10 @@ int64_t kv_cache_inst::compute_trim_length(const kernel_impl_params& impl_param,
     const auto sequence_axis_idx = static_cast<size_t>(sequence_axis);
     OPENVINO_ASSERT(past_shape[sequence_axis_idx].is_static());
 
-    const auto trim_length = past_shape[sequence_axis_idx].get_length() - past_dim_updated[0];
-    OPENVINO_ASSERT(trim_length >= 0, "[GPU] past_seq_len shouldn't exceed stored sequence length");
-
-    return trim_length;
+    // The kept length is the end of a slice: a negative one counts from the end of the past, and it is limited to the past
+    const auto past_length = past_shape[sequence_axis_idx].get_length();
+    const auto kept_length = past_dim_updated[0] < 0 ? past_dim_updated[0] + past_length : past_dim_updated[0];
+    return past_length - std::clamp<int64_t>(kept_length, 0, past_length);
 }
 
 layout kv_cache_inst::calc_output_layout(const kv_cache_node& node, kernel_impl_params const& impl_param) {

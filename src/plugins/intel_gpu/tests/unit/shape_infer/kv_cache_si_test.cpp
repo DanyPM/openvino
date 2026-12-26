@@ -85,4 +85,63 @@ INSTANTIATE_TEST_SUITE_P(smoke, kv_cache_test,
         },
     }));
 
+struct kv_cache_trim_test_params {
+    int64_t slice_end;
+    int64_t kept_length;
+};
+
+class kv_cache_trim_test : public testing::TestWithParam<kv_cache_trim_test_params> {};
+
+// The kept part of the past is past[:, :, 0:slice_end]
+TEST_P(kv_cache_trim_test, keeps_the_same_length_as_slice) {
+    const auto& p = GetParam();
+    auto& engine = get_test_engine();
+    const int64_t past_length = 10;
+    const int64_t new_length = 3;
+    const std::vector<layout> layouts{layout{ov::PartialShape{1, 2, past_length, 4}, data_types::f16, format::bfyx},
+                                      layout{ov::PartialShape{1, 2, new_length, 4}, data_types::f16, format::bfyx},
+                                      layout{ov::PartialShape{1}, data_types::i64, format::bfyx}};
+
+    cldnn::program prog(engine);
+    std::vector<std::shared_ptr<input_layout>> input_prims;
+    std::vector<input_info> input_ids;
+    for (size_t i = 0; i < layouts.size(); i++) {
+        const auto id = "data" + std::to_string(i);
+        input_prims.push_back(std::make_shared<input_layout>(id, layouts[i]));
+        input_ids.push_back(input_info(id));
+    }
+    const ov::op::util::VariableInfo info{ov::PartialShape{1, 2, -1, 4}, data_types::f16, "v0"};
+    const bool trim = true;
+    auto kv_cache_prim = std::make_shared<kv_cache>("output", input_ids, info, 2, 0, false, trim, false);
+    auto& kv_cache_node = prog.get_or_create(kv_cache_prim);
+    for (auto& input_prim : input_prims) {
+        program_wrapper::add_connection(prog, prog.get_or_create(input_prim), kv_cache_node);
+    }
+
+    auto slice_end = engine.allocate_memory(layouts[2]);
+    set_values<int64_t>(slice_end, {p.slice_end});
+    auto params = kv_cache_node.get_kernel_impl_params();
+    params->memory_deps[2] = slice_end;
+
+    EXPECT_EQ(kv_cache_inst::compute_trim_length(*params, *kv_cache_prim), past_length - p.kept_length);
+    const auto res = kv_cache_inst::calc_output_layouts<ov::PartialShape>(kv_cache_node, *params);
+    ASSERT_EQ(res.size(), 1);
+    EXPECT_EQ(res[0].get_partial_shape(), ov::PartialShape({1, 2, p.kept_length + new_length, 4}));
+}
+
+TEST(kv_cache_max_pad_test, empty_sequence_can_use_the_whole_buffer) {
+    const size_t buffer_size = 1 * 2 * 16 * 4;
+    EXPECT_EQ(kv_cache_inst::get_max_pad({ov::PartialShape{1, 2, 10, 4}, data_types::f16, format::bfyx}, buffer_size, 2), 6);
+    EXPECT_EQ(kv_cache_inst::get_max_pad({ov::PartialShape{1, 2, 0, 4}, data_types::f16, format::bfyx}, buffer_size, 2), 16);
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         kv_cache_trim_test,
+                         testing::Values(kv_cache_trim_test_params{7, 7},
+                                         kv_cache_trim_test_params{10, 10},
+                                         kv_cache_trim_test_params{0, 0},
+                                         kv_cache_trim_test_params{-1, 9},
+                                         kv_cache_trim_test_params{-12, 0},
+                                         kv_cache_trim_test_params{INT32_MAX, 10}));
+
 }  // shape_infer_tests
