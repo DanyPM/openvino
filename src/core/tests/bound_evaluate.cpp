@@ -9,6 +9,7 @@
 #include "common_test_utils/test_assertions.hpp"
 #include "common_test_utils/type_prop.hpp"
 #include "openvino/op/concat.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/reduce_prod.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/util/framework_node.hpp"
@@ -16,6 +17,7 @@
 using namespace ov;
 using ov::op::v0::Concat;
 using ov::op::v0::Constant;
+using ov::op::v0::Convert;
 using ov::op::v0::Parameter;
 using ov::op::v0::Result;
 using ov::op::v1::ReduceProd;
@@ -112,4 +114,62 @@ TEST(BoundEvaluatorTest, reduce_prod_bounds_for_non_negative_data) {
     ASSERT_TRUE(lower && upper);
     EXPECT_EQ(lower.data<int64_t>()[0], 1);
     EXPECT_EQ(upper.data<int64_t>()[0], 6);
+}
+
+using ConvertBoundParams =
+    std::tuple<int64_t, int64_t>;  // upper bound of the dimension, upper bound after the conversion to i32
+
+class ConvertBoundTest : public ::testing::TestWithParam<ConvertBoundParams> {};
+
+TEST_P(ConvertBoundTest, upper_bound_does_not_wrap) {
+    const auto& [dim_upper, expected] = GetParam();
+    const auto data = std::make_shared<Parameter>(element::f32, PartialShape{{3, dim_upper}});
+    const auto shape = std::make_shared<ShapeOf>(data);
+    const auto convert = std::make_shared<Convert>(shape, element::i32);
+
+    const auto& [lower, upper] = ov::util::evaluate_both_bounds(convert->output(0));
+    ASSERT_TRUE(lower && upper);
+    EXPECT_EQ(lower.data<int32_t>()[0], 3);
+    EXPECT_EQ(upper.data<int32_t>()[0], expected);
+}
+
+INSTANTIATE_TEST_SUITE_P(BoundEvaluatorTest,
+                         ConvertBoundTest,
+                         ::testing::Values(ConvertBoundParams{10, 10},
+                                           ConvertBoundParams{INT32_MAX - 1LL, INT32_MAX - 1LL},
+                                           ConvertBoundParams{INT32_MAX, INT32_MAX},
+                                           ConvertBoundParams{INT32_MAX + 1LL, INT32_MAX},
+                                           ConvertBoundParams{1LL << 32, INT32_MAX},
+                                           ConvertBoundParams{(1LL << 32) + 5, INT32_MAX},
+                                           ConvertBoundParams{1LL << 62, INT32_MAX},
+                                           ConvertBoundParams{INT64_MAX - 1, INT32_MAX}));
+
+TEST(ConvertBoundTestCases, known_value_is_converted_like_in_evaluate) {
+    const auto value = Constant::create(element::i64, Shape{1}, {0xFFFFFFFFLL});
+    const auto convert = std::make_shared<Convert>(value, element::i32);
+
+    const auto& [lower, upper] = ov::util::evaluate_both_bounds(convert->output(0));
+    ASSERT_TRUE(lower && upper);
+    EXPECT_EQ(lower.data<int32_t>()[0], -1);
+    EXPECT_EQ(upper.data<int32_t>()[0], -1);
+}
+
+TEST(ConvertBoundTestCases, range_above_the_output_type_is_not_a_known_value) {
+    const auto data = std::make_shared<Parameter>(element::f32, PartialShape{{1LL << 32, 1LL << 33}});
+    const auto convert = std::make_shared<Convert>(std::make_shared<ShapeOf>(data), element::i32);
+
+    const auto& [lower, upper] = ov::util::evaluate_both_bounds(convert->output(0));
+    ASSERT_TRUE(lower && upper);
+    EXPECT_LT(lower.data<int32_t>()[0], upper.data<int32_t>()[0]);
+}
+
+TEST(ConvertBoundTestCases, bounds_go_through_f64) {
+    const auto data = std::make_shared<Parameter>(element::f32, PartialShape{{3, 10}});
+    const auto to_f64 = std::make_shared<Convert>(std::make_shared<ShapeOf>(data), element::f64);
+    const auto to_i64 = std::make_shared<Convert>(to_f64, element::i64);
+
+    const auto& [lower, upper] = ov::util::evaluate_both_bounds(to_i64->output(0));
+    ASSERT_TRUE(lower && upper);
+    EXPECT_EQ(lower.data<int64_t>()[0], 3);
+    EXPECT_EQ(upper.data<int64_t>()[0], 10);
 }

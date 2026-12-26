@@ -8,6 +8,7 @@
 #include "itt.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/equal.hpp"
+#include "openvino/op/greater_eq.hpp"
 #include "openvino/op/select.hpp"
 #include "openvino/reference/convert.hpp"
 #include "openvino/reference/utils/type_util.hpp"
@@ -135,7 +136,10 @@ private:
 };
 
 namespace {
-bool evaluate_bound(const Node* const node, TensorVector& output_values, const Tensor& input_bound) {
+bool evaluate_bound(const Node* const node,
+                    TensorVector& output_values,
+                    const Tensor& input_bound,
+                    const bool is_upper_of_unknown_value = false) {
     OPENVINO_ASSERT(node, output_values.size() == 1);
 
     if (input_bound) {
@@ -165,7 +169,18 @@ bool evaluate_bound(const Node* const node, TensorVector& output_values, const T
         auto outputs = TensorVector{{element::boolean, in_bound_shape}};
         const auto& input_dynamic_mask = outputs[0];
 
-        return v1::Equal().evaluate(outputs, {input_bound, std::move(input_max)}) &&
+        bool has_mask = false;
+        if (is_upper_of_unknown_value && input_et.is_integral() && output_et.is_integral() &&
+            input_et.bitwidth() > output_et.bitwidth()) {
+            // An upper bound which does not fit in the output type can wrap to a smaller value
+            auto narrow_max = TensorVector{{input_et, output_max.get_shape()}};
+            has_mask = v0::Convert().evaluate(narrow_max, {output_max}) &&
+                       v1::GreaterEqual().evaluate(outputs, {input_bound, narrow_max[0]});
+        } else {
+            has_mask = v1::Equal().evaluate(outputs, {input_bound, std::move(input_max)});
+        }
+
+        return has_mask &&
                v1::Select().evaluate(output_values, {input_dynamic_mask, std::move(output_max), output_values[0]});
     } else {
         return false;
@@ -277,7 +292,8 @@ bool Convert::evaluate_lower(TensorVector& output_values) const {
 }
 
 bool Convert::evaluate_upper(TensorVector& output_values) const {
-    return convert::evaluate_bound(this, output_values, get_input_tensor(0).get_upper_value());
+    const auto& input = get_input_tensor(0);
+    return convert::evaluate_bound(this, output_values, input.get_upper_value(), !input.has_and_set_bound());
 }
 
 bool Convert::evaluate_symbol(TensorSymbolVector& output_symbols) const {
