@@ -148,6 +148,78 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                                             ::testing::Values(8, 10)),
                          FuseMoERouterTest::get_test_case_name);
 
+// The indices are read through several Converts and directly from TopK
+class FuseMoERouterIndicesConsumersTest : public TransformationTestsF, public ::testing::WithParamInterface<MoERoutingType> {};
+
+TEST_P(FuseMoERouterIndicesConsumersTest, CompareFunctions) {
+    const auto routing_type = GetParam();
+    const auto data_precision = element::f16;
+    const size_t num_expert = 128;
+    const size_t top_k = 8;
+    const auto build_routing_weights = [&](const std::shared_ptr<ov::op::v0::Parameter>& hidden_states) {
+        auto routers = op::v0::Constant::create(data_precision, Shape{2048, num_expert}, {0.2});
+        return std::make_shared<ov::op::v0::MatMul>(hidden_states, routers);
+    };
+    const auto unsqueeze = [](const ov::Output<ov::Node>& output) {
+        return std::make_shared<ov::op::v0::Unsqueeze>(output, ov::op::v0::Constant::create(element::i32, Shape{1}, {0}));
+    };
+    {
+        auto hidden_states = std::make_shared<ov::op::v0::Parameter>(data_precision, Shape{32, 2048});
+        const auto routing_weights = build_routing_weights(hidden_states);
+        const auto [weights, converted_indices] = routing_type == MoERoutingType::SOFTMAX
+                                                      ? build_softmax_routing_for_fuse_test(routing_weights, top_k, true)
+                                                      : build_sigmoid_routing_for_fuse_test(routing_weights, data_precision, num_expert, top_k, true);
+        const auto topk_indices = converted_indices.get_node()->input_value(0);
+        auto indices_i16 = std::make_shared<ov::op::v0::Convert>(topk_indices, element::i16);
+        model = std::make_shared<ov::Model>(ov::OutputVector{unsqueeze(weights), unsqueeze(converted_indices), unsqueeze(topk_indices), unsqueeze(indices_i16)},
+                                            ov::ParameterVector{hidden_states});
+    }
+    manager.register_pass<FuseMoERouter>(std::vector<ov::element::Type>{data_precision});
+    {
+        auto hidden_states = std::make_shared<ov::op::v0::Parameter>(data_precision, Shape{32, 2048});
+        ov::intel_gpu::op::MoERouterFused::Config router_config;
+        router_config.num_expert = num_expert;
+        router_config.top_k = top_k;
+        ov::OutputVector router_args{build_routing_weights(hidden_states)};
+        if (routing_type == MoERoutingType::SIGMOID_BIAS) {
+            router_config.routing_type = ov::intel_gpu::op::MoERouterFused::RoutingType::SIGMOID_BIAS;
+            router_args.push_back(op::v0::Constant::create(data_precision, Shape{1, num_expert}, {0.1f}));
+            router_args.push_back(op::v0::Constant::create(data_precision, Shape{1, 1}, {1e-6f}));
+        }
+        auto router = std::make_shared<ov::intel_gpu::op::MoERouterFused>(router_args, router_config);
+        auto indices_i64 = std::make_shared<ov::op::v0::Convert>(router->output(1), element::i64);
+        auto indices_i16 = std::make_shared<ov::op::v0::Convert>(router->output(1), element::i16);
+        model_ref = std::make_shared<ov::Model>(
+            ov::OutputVector{unsqueeze(router->output(0)), unsqueeze(router->output(1)), unsqueeze(indices_i64), unsqueeze(indices_i16)},
+            ov::ParameterVector{hidden_states});
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke, FuseMoERouterIndicesConsumersTest, ::testing::Values(MoERoutingType::SOFTMAX, MoERoutingType::SIGMOID_BIAS));
+
+// A consumer that the fused router cannot replace: the TopK values, the TopK indices or the converted indices are a model output
+class FuseMoERouterIrreplaceableConsumerTest : public TransformationTestsF, public ::testing::WithParamInterface<std::tuple<MoERoutingType, size_t>> {};
+
+TEST_P(FuseMoERouterIrreplaceableConsumerTest, NotFused) {
+    const auto& [routing_type, consumed_output] = GetParam();
+    const auto data_precision = element::f16;
+    auto hidden_states = std::make_shared<ov::op::v0::Parameter>(data_precision, Shape{32, 2048});
+    auto routers = op::v0::Constant::create(data_precision, Shape{2048, 128}, {0.2});
+    auto routing_weights = std::make_shared<ov::op::v0::MatMul>(hidden_states, routers);
+    const auto [weights, converted_indices] = routing_type == MoERoutingType::SOFTMAX
+                                                  ? build_softmax_routing_for_fuse_test(routing_weights, 8, true)
+                                                  : build_sigmoid_routing_for_fuse_test(routing_weights, data_precision, 128, 8, true);
+    const auto topk = converted_indices.get_node()->get_input_node_shared_ptr(0);
+    auto weights_out = std::make_shared<ov::op::v0::Unsqueeze>(weights, ov::op::v0::Constant::create(element::i32, Shape{1}, {0}));
+    const ov::OutputVector outputs{topk->output(0), topk->output(1), converted_indices};
+    model = std::make_shared<ov::Model>(ov::OutputVector{weights_out, outputs.at(consumed_output)}, ov::ParameterVector{hidden_states});
+    manager.register_pass<FuseMoERouter>(std::vector<ov::element::Type>{data_precision});
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         FuseMoERouterIrreplaceableConsumerTest,
+                         ::testing::Combine(::testing::Values(MoERoutingType::SOFTMAX, MoERoutingType::SIGMOID_BIAS), ::testing::Values(0, 1, 2)));
+
 TEST_F(TransformationTestsF, FuseMoERouter_unsupported_activation_type) {
     auto hidden_states = std::make_shared<ov::op::v0::Parameter>(element::f32, Shape{4, 8, 2048});
     auto flatten_shape = op::v0::Constant::create(element::i32, Shape{2}, {32, 2048});

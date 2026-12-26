@@ -4,6 +4,7 @@
 
 #include "fuse_moe_router.hpp"
 
+#include <algorithm>
 #include <memory>
 
 #include "intel_gpu/op/moe_router_fused.hpp"
@@ -20,6 +21,7 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/result.hpp"
 #include "openvino/op/sigmoid.hpp"
 #include "openvino/op/softmax.hpp"
 #include "openvino/op/topk.hpp"
@@ -36,6 +38,50 @@ namespace ov::intel_gpu {
 using namespace ov::pass::pattern;
 using namespace ov::pass;
 
+namespace {
+
+/// The fused router may order the selected experts differently from TopK, so only its own weights and indices may be used together.
+/// This is not possible if the TopK values have consumers besides the ones that the fusion removes, or if a Result reads the indices
+/// directly or through one Convert: the names of the model output belong to the replaced node.
+bool has_irreplaceable_topk_consumer(const std::shared_ptr<ov::Node>& topk, size_t removed_values_consumers) {
+    const auto feeds_result = [](const ov::Output<ov::Node>& output) {
+        const auto consumers = output.get_target_inputs();
+        return std::any_of(consumers.begin(), consumers.end(), [](const ov::Input<ov::Node>& consumer) {
+            return ov::is_type<ov::op::v0::Result>(consumer.get_node());
+        });
+    };
+    const auto indices_consumers = topk->output(1).get_target_inputs();
+    return topk->output(0).get_target_inputs().size() != removed_values_consumers || feeds_result(topk->output(1)) ||
+           std::any_of(indices_consumers.begin(), indices_consumers.end(), [&](const ov::Input<ov::Node>& consumer) {
+               return ov::is_type<ov::op::v0::Convert>(consumer.get_node()) && feeds_result(consumer.get_node()->output(0));
+           });
+}
+
+/// Redirects every consumer of the TopK indices to the indices of the fused router. A Convert to the type of the router is bypassed.
+void replace_topk_indices(const std::shared_ptr<ov::Node>& topk, const std::shared_ptr<ov::Node>& router_node) {
+    const auto topk_indices = topk->output(1);
+    const auto router_indices = router_node->output(1);
+    auto direct_indices = router_indices;
+    for (auto consumer : topk_indices.get_target_inputs()) {
+        const auto* convert = ov::as_type<ov::op::v0::Convert>(consumer.get_node());
+        if (convert && convert->get_element_type() == router_indices.get_element_type()) {
+            for (auto convert_consumer : convert->output(0).get_target_inputs()) {
+                convert_consumer.replace_source_output(router_indices);
+            }
+        } else if (convert) {
+            consumer.replace_source_output(router_indices);
+        } else {
+            if (direct_indices.get_element_type() != topk_indices.get_element_type()) {
+                direct_indices = std::make_shared<ov::op::v0::Convert>(router_indices, topk_indices.get_element_type());
+                ov::copy_runtime_info(topk, direct_indices.get_node_shared_ptr());
+            }
+            consumer.replace_source_output(direct_indices);
+        }
+    }
+}
+
+}  // namespace
+
 FuseMoESoftmaxRouter::FuseMoESoftmaxRouter(const std::vector<ov::element::Type>& supported_activation_types) {
     auto routing_matmul = wrap_type<ov::op::v0::MatMul>(type_matches_any(supported_activation_types));
 
@@ -51,6 +97,11 @@ FuseMoESoftmaxRouter::FuseMoESoftmaxRouter(const std::vector<ov::element::Type>&
             return false;
         }
         const auto& pattern_map = m.get_pattern_value_map();
+        const auto topk = pattern_map.at(topk_m).get_node_shared_ptr();
+        // ReduceSum and Divide
+        if (has_irreplaceable_topk_consumer(topk, 2)) {
+            return false;
+        }
         const auto& topk_in_shape = pattern_map.at(softmax_m).get_partial_shape();
         const auto& topk_out_shape = m.get_pattern_map().at(topk_m)->output(0).get_partial_shape();
         for (const auto& shape : {topk_in_shape, topk_out_shape}) {
@@ -70,17 +121,7 @@ FuseMoESoftmaxRouter::FuseMoESoftmaxRouter(const std::vector<ov::element::Type>&
 
         OPENVINO_ASSERT(ov::replace_output_update_name(pattern_map.at(norm_m), router_node->output(0)), "MoERouter fusion failed");
 
-        // TopK indices output may be followed by an optional Convert (i64 -> i32).
-        // Since the matcher doesn't support several roots, the Convert is detected in the callback.
-        auto actual_topk = pattern_map.at(topk_m).get_node_shared_ptr();
-        auto indices_output = actual_topk->output(1);
-        for (const auto& consumer_in : actual_topk->output(1).get_target_inputs()) {
-            if (ov::is_type<ov::op::v0::Convert>(consumer_in.get_node())) {
-                indices_output = consumer_in.get_node()->output(0);
-                break;
-            }
-        }
-        OPENVINO_ASSERT(ov::replace_output_update_name(indices_output, router_node->output(1)), "MoERouter fusion failed");
+        replace_topk_indices(topk, router_node);
         return true;
     };
 
@@ -113,6 +154,11 @@ FuseMoESigmoidRouter::FuseMoESigmoidRouter(const std::vector<ov::element::Type>&
             return false;
         }
         const auto& pattern_map = m.get_pattern_value_map();
+        const auto topk = pattern_map.at(topk_m).get_node_shared_ptr();
+        // The weights are gathered from the Sigmoid, not from the TopK values
+        if (has_irreplaceable_topk_consumer(topk, 0)) {
+            return false;
+        }
         const auto& topk_in_shape = pattern_map.at(add_m).get_partial_shape();
         const auto& topk_out_shape = m.get_pattern_map().at(topk_m)->output(1).get_partial_shape();
         for (const auto& shape : {topk_in_shape, topk_out_shape}) {
@@ -133,7 +179,7 @@ FuseMoESigmoidRouter::FuseMoESigmoidRouter(const std::vector<ov::element::Type>&
         ov::copy_runtime_info(m.get_match_root(), router_node);
 
         OPENVINO_ASSERT(ov::replace_output_update_name(pattern_map.at(norm_m), router_node->output(0)), "MoERouter fusion failed");
-        OPENVINO_ASSERT(ov::replace_output_update_name(pattern_map.at(indices_m), router_node->output(1)), "MoERouter fusion failed");
+        replace_topk_indices(topk, router_node);
         return true;
     };
 
