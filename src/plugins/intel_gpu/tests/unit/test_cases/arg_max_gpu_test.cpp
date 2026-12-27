@@ -1852,8 +1852,8 @@ void run_topk_radix_case(const ov::PartialShape& network_shape,
 
         auto indices = indices_outputs.at("arg_max").get_memory();
         auto out_values = values_outputs.at("arg_max").get_memory();
-        ASSERT_EQ(indices->get_layout().count(), expected.size());
-        ASSERT_EQ(out_values->get_layout().count(), expected.size());
+        ASSERT_EQ(indices_outputs.at("arg_max").get_layout().count(), expected.size());
+        ASSERT_EQ(values_outputs.at("arg_max").get_layout().count(), expected.size());
         cldnn::mem_lock<int32_t, mem_lock_type::read> indices_ptr(indices, get_test_stream());
         cldnn::mem_lock<T, mem_lock_type::read> values_ptr(out_values, get_test_stream());
         for (size_t i = 0; i < expected.size(); ++i) {
@@ -1952,7 +1952,6 @@ TEST(arg_max_gpu_topk_axis_bf16, internal_buffer_sort_indices) {
         "arg_max_min_axis"));
 }
 
-// A dynamic sort axis selects the axis kernel by default.
 TEST(arg_max_gpu_topk_axis_bf16, dynamic_sort_axis) {
     ASSERT_NO_FATAL_FAILURE(run_topk_radix_case<ov::bfloat16>(
         ov::PartialShape{-1, -1, 1, 1},
@@ -1964,8 +1963,164 @@ TEST(arg_max_gpu_topk_axis_bf16, dynamic_sort_axis) {
             return topk_radix_random_values(rows, row_size, 43);
         },
         ov::op::TopKSortType::SORT_INDICES,
-        "arg_max_min_axis",
-        false));
+        "arg_max_min_axis"));
+}
+
+// The length of the sorted rows is only known at execution.
+TEST(arg_max_gpu_topk_radix, dynamic_sort_axis) {
+    const std::vector<ov::PartialShape> shapes = {{2, 67, 1, 1}, {3, 257, 1, 1}, {1, 11, 1, 1}, {2, 40000, 1, 1}, {4, 6, 1, 1}, {2, 257, 1, 1}};
+    for (const auto mode : {ov::op::TopKMode::MAX, ov::op::TopKMode::MIN}) {
+        for (const auto sort : {ov::op::TopKSortType::SORT_VALUES, ov::op::TopKSortType::SORT_INDICES, ov::op::TopKSortType::NONE}) {
+            SCOPED_TRACE(testing::Message() << mode << ", " << sort);
+            const auto random = [](size_t rows, size_t row_size) {
+                return topk_radix_random_values(rows, row_size, 43);
+            };
+            const auto tied = [](size_t rows, size_t row_size) {
+                return topk_radix_tied_values(rows, row_size, 3, 59);
+            };
+            ASSERT_NO_FATAL_FAILURE(run_topk_radix_case<ov::bfloat16>({-1, -1, 1, 1}, shapes, 1, mode, 5, random, sort));
+            ASSERT_NO_FATAL_FAILURE(run_topk_radix_case<ov::float16>({-1, -1, 1, 1}, shapes, 1, mode, 5, tied, sort));
+            ASSERT_NO_FATAL_FAILURE(run_topk_radix_case<float>({-1, -1, 1, 1}, shapes, 1, mode, 5, tied, sort));
+        }
+    }
+}
+
+TEST(arg_max_gpu_topk_radix, dynamic_sort_axis_special_values) {
+    for (const auto mode : {ov::op::TopKMode::MAX, ov::op::TopKMode::MIN}) {
+        SCOPED_TRACE(mode);
+        const auto special = [mode](size_t rows, size_t row_size) {
+            return topk_radix_special_values(rows, row_size, mode);
+        };
+        ASSERT_NO_FATAL_FAILURE(run_topk_radix_case<ov::float16>({-1, -1, 1, 1}, {{2, 512, 1, 1}, {1, 20000, 1, 1}}, 1, mode, 16, special));
+        ASSERT_NO_FATAL_FAILURE(run_topk_radix_case<float>({-1, -1, 1, 1}, {{2, 512, 1, 1}, {1, 20000, 1, 1}}, 1, mode, 16, special));
+    }
+}
+
+// The thresholds apply to the larger of K and the lower bound of the dynamic sort axis.
+TEST(arg_max_gpu_topk_radix, dynamic_sort_axis_selection_depends_on_the_shortest_row) {
+    const auto generate = [](size_t rows, size_t row_size) {
+        return topk_radix_random_values(rows, row_size, 47);
+    };
+    const auto check = [&](const ov::Dimension& sort_dim, int64_t row_size, int32_t top_k, const char* kernel) {
+        SCOPED_TRACE(testing::Message() << sort_dim << ", k=" << top_k);
+        ASSERT_NO_FATAL_FAILURE(run_topk_radix_case<ov::float16>({-1, sort_dim, 1, 1},
+                                                                 {{2, row_size, 1, 1}},
+                                                                 1,
+                                                                 ov::op::TopKMode::MAX,
+                                                                 top_k,
+                                                                 generate,
+                                                                 ov::op::TopKSortType::SORT_VALUES,
+                                                                 kernel,
+                                                                 false));
+    };
+    ASSERT_NO_FATAL_FAILURE(check(ov::Dimension::dynamic(), 5000, 2048, "arg_max_min_topk_radix"));
+    ASSERT_NO_FATAL_FAILURE(check(ov::Dimension::dynamic(), 300, 256, "arg_max_min_topk_radix"));
+    ASSERT_NO_FATAL_FAILURE(check(ov::Dimension::dynamic(), 300, 255, "arg_max_min_axis"));
+    ASSERT_NO_FATAL_FAILURE(check(ov::Dimension(256, -1), 300, 5, "arg_max_min_topk_radix"));
+    ASSERT_NO_FATAL_FAILURE(check(ov::Dimension(255, -1), 300, 5, "arg_max_min_axis"));
+    ASSERT_NO_FATAL_FAILURE(check(ov::Dimension(1024, -1), 1500, 1, "arg_max_min_topk_radix"));
+    ASSERT_NO_FATAL_FAILURE(check(ov::Dimension(1023, -1), 1500, 1, "arg_max_min_axis"));
+}
+
+TEST(arg_max_gpu_topk_radix, dynamic_sort_axis_two_outputs_bfzyx) {
+    constexpr int32_t top_k = 3;
+    constexpr int32_t x_size = 4;
+    auto& engine = get_test_engine();
+    topology topology;
+    topology.add(input_layout("input", layout{ov::PartialShape{-1, 1, -1, 1, x_size}, data_types::f16, format::bfzyx}));
+    auto topk =
+        arg_max_min("arg_max", {input_info("input")}, ov::op::TopKMode::MAX, top_k, 2, ov::op::TopKSortType::SORT_VALUES, true, true, data_types::f16, 2);
+    topk.output_data_types = {data_types::f16, data_types::i32};
+    topology.add(topk);
+    auto config = get_radix_topk_config(engine, format::bfzyx);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network network(engine, topology, config);
+    for (const auto& [batch, sort_size] : std::vector<std::pair<int32_t, int32_t>>{{2, 300}, {1, 17}, {3, 2000}}) {
+        SCOPED_TRACE(testing::Message() << batch << " x " << sort_size);
+        auto input = engine.allocate_memory(layout{ov::PartialShape{batch, 1, sort_size, 1, x_size}, data_types::f16, format::bfzyx});
+        // rows holds each sorted row in turn; data has the X axis inside the sorted one
+        const auto rows = topk_radix_rounded<ov::float16>(topk_radix_random_values(batch * x_size, sort_size, 67));
+        std::vector<ov::float16> data(rows.size());
+        for (int32_t row = 0; row < batch * x_size; ++row) {
+            for (int32_t z = 0; z < sort_size; ++z) {
+                data[(row / x_size * sort_size + z) * x_size + row % x_size] = ov::float16(rows[row * sort_size + z]);
+            }
+        }
+        const auto expected = topk_radix_reference_indices(rows, batch * x_size, sort_size, top_k, ov::op::TopKMode::MAX, ov::op::TopKSortType::SORT_VALUES);
+        set_values(input, data);
+        network.set_input_data("input", input);
+        const auto outputs = network.execute();
+        ASSERT_NO_FATAL_FAILURE(assert_radix_topk_selected(network));
+        const auto values = outputs.at("arg_max").get_memory();
+        const auto indices = network.get_primitive("arg_max")->output_memory_ptr(1);
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> values_ptr(values, get_test_stream());
+        cldnn::mem_lock<int32_t, mem_lock_type::read> indices_ptr(indices, get_test_stream());
+        for (int32_t row = 0; row < batch * x_size; ++row) {
+            for (int32_t k = 0; k < top_k; ++k) {
+                const size_t out = (row / x_size * top_k + k) * x_size + row % x_size;
+                const int32_t index = expected[row * top_k + k];
+                ASSERT_EQ(indices_ptr[out], index) << "row " << row << ", rank " << k;
+                ASSERT_EQ(static_cast<float>(values_ptr[out]), rows[row * sort_size + index]) << "row " << row << ", rank " << k;
+            }
+        }
+    }
+}
+
+void run_topk_radix_short_rows_case(ov::op::TopKMode mode, ov::op::TopKSortType sort, bool return_values, bool is_caching_test) {
+    constexpr int32_t top_k = 6;
+    constexpr int32_t rows = 2;
+    SCOPED_TRACE(testing::Message() << mode << ", " << sort << ", values=" << return_values << ", cached=" << is_caching_test);
+    auto& engine = get_test_engine();
+    topology topology;
+    topology.add(input_layout("input", layout{ov::PartialShape{-1, -1, 1, 1}, data_types::f32, format::bfyx}));
+    topology.add(arg_max_min("arg_max", {input_info("input")}, mode, top_k, 1, sort, return_values, false, return_values ? data_types::f32 : data_types::i32));
+    auto config = get_radix_topk_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    auto network = get_network(engine, topology, config, get_test_stream_ptr(), is_caching_test);
+    for (const int32_t row_size : {4, 1, 8, 3}) {
+        SCOPED_TRACE(row_size);
+        const size_t count = std::min(row_size, top_k);
+        const auto values = topk_radix_random_values(rows, row_size, 61);
+        const auto expected = topk_radix_reference_indices(values, rows, row_size, count, mode, sort);
+        auto input = engine.allocate_memory(layout{ov::PartialShape{rows, row_size, 1, 1}, data_types::f32, format::bfyx});
+        set_values(input, values);
+        network->set_input_data("input", input);
+        const auto output = network->execute().at("arg_max");
+        ASSERT_NO_FATAL_FAILURE(assert_radix_topk_selected(*network));
+        ASSERT_EQ(output.get_layout().get_partial_shape(), (ov::PartialShape{rows, top_k, 1, 1}));
+        const auto check = [&](const auto& actual, const auto& reference) {
+            for (size_t row = 0; row < rows; ++row) {
+                for (size_t k = 0; k < count; ++k) {
+                    EXPECT_EQ(actual[row * top_k + k], reference(row, expected[row * count + k])) << "row " << row << ", rank " << k;
+                }
+            }
+        };
+        if (return_values) {
+            check(cldnn::mem_lock<float, mem_lock_type::read>(output.get_memory(), get_test_stream()), [&](size_t row, int32_t index) {
+                return values[row * row_size + index];
+            });
+        } else {
+            check(cldnn::mem_lock<int32_t, mem_lock_type::read>(output.get_memory(), get_test_stream()), [](size_t, int32_t index) {
+                return index;
+            });
+        }
+    }
+}
+
+TEST(arg_max_gpu_topk_radix, dynamic_sort_axis_rows_shorter_than_k) {
+    for (const auto mode : {ov::op::TopKMode::MAX, ov::op::TopKMode::MIN}) {
+        for (const auto sort : {ov::op::TopKSortType::SORT_VALUES, ov::op::TopKSortType::SORT_INDICES, ov::op::TopKSortType::NONE}) {
+            for (const bool return_values : {false, true}) {
+                ASSERT_NO_FATAL_FAILURE(run_topk_radix_short_rows_case(mode, sort, return_values, false));
+            }
+        }
+    }
+}
+
+TEST(arg_max_gpu_topk_radix, dynamic_sort_axis_rows_shorter_than_k_cached) {
+    for (const bool return_values : {false, true}) {
+        ASSERT_NO_FATAL_FAILURE(run_topk_radix_short_rows_case(ov::op::TopKMode::MAX, ov::op::TopKSortType::SORT_VALUES, return_values, true));
+    }
 }
 
 // Below 1024 values, k=1 keeps F16 on the axis kernel but selects radix for BF16 from 128 values.

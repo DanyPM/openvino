@@ -95,6 +95,11 @@ public:
             argm_params.topK = top_k;
         }
 
+        const auto& sort_dim = impl_param.get_input_layout().get_partial_shape()[axis];
+        if (sort_dim.is_dynamic()) {
+            argm_params.minSortSize = static_cast<size_t>(sort_dim.get_min_length());
+        }
+
         if (mode == ov::op::TopKMode::MAX) {
             argm_params.argMaxMinOut = kernel_selector::argm_output::MAX;
         } else {

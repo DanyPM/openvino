@@ -215,6 +215,14 @@ KERNEL(arg_max_min_topk_radix)(
     __global uint* my_sortable = sortable_buf + output_idx * VALUES_NUM;
 #endif
 
+#ifdef DYNAMIC_SORT_SIZE
+    // A row can hold fewer than TOP_K values; the outputs after its last value are unspecified.
+    const uint selected_k = min((uint)TOP_K, values_count);
+    #define SELECTED_K selected_k
+#else
+    #define SELECTED_K TOP_K
+#endif
+
     uint base_indices[] = { 0, 0, 0, 0, 0 };
     if (OPERATION_NUM > 1) {
         FUNC_CALL(get_indices_from_dims)(OPTIONAL_SHAPE_INFO_TENSOR output_idx, base_indices);
@@ -287,13 +295,13 @@ KERNEL(arg_max_min_topk_radix)(
             uint cumulative = already_above;
 #ifdef MAX_OUT
             int group = BUCKET_GROUPS - 1;
-            while (group > 0 && cumulative + bucket_group_counts[group] < TOP_K) {
+            while (group > 0 && cumulative + bucket_group_counts[group] < SELECTED_K) {
                 cumulative += bucket_group_counts[group];
                 group--;
             }
             for (int b = (group + 1) * BUCKET_GROUP_SIZE - 1; b >= 0; b--) {
                 cumulative += histogram[b];
-                if (cumulative >= TOP_K) {
+                if (cumulative >= SELECTED_K) {
                     threshold_bucket = (uint)b;
                     count_above = cumulative - histogram[b];
                     break;
@@ -301,13 +309,13 @@ KERNEL(arg_max_min_topk_radix)(
             }
 #else
             uint group = 0;
-            while (group < BUCKET_GROUPS - 1 && cumulative + bucket_group_counts[group] < TOP_K) {
+            while (group < BUCKET_GROUPS - 1 && cumulative + bucket_group_counts[group] < SELECTED_K) {
                 cumulative += bucket_group_counts[group];
                 group++;
             }
             for (uint b = group * BUCKET_GROUP_SIZE; b < NUM_BUCKETS; b++) {
                 cumulative += histogram[b];
-                if (cumulative >= TOP_K) {
+                if (cumulative >= SELECTED_K) {
                     threshold_bucket = b;
                     count_above = cumulative - histogram[b];
                     break;
@@ -483,7 +491,7 @@ KERNEL(arg_max_min_topk_radix)(
     // Zero and NaN values are reloaded from the input, because their keys drop the sign of zero
     // and the NaN payload.
     // ============================================================
-    for (uint k = lid; k < TOP_K; k += lws) {
+    for (uint k = lid; k < SELECTED_K; k += lws) {
 #ifdef RADIX_MERGE_STAGE
         uint idx = candidate_idxs[output_idx * RADIX_CANDIDATES_NUM + sort_idxs[k]];
 #else
@@ -540,4 +548,5 @@ KERNEL(arg_max_min_topk_radix)(
 #undef NUM_PASSES
 #undef PAIR_GT
 #undef GATHER_LIMIT
+#undef SELECTED_K
 #undef FILL_IDX

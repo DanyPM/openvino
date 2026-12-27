@@ -18,6 +18,7 @@ struct arg_max_min_params : public base_params {
     ArgMaxMinOut argMaxMinOut = ArgMaxMinOut::MAX;
     ArgMaxMinSortType argMaxMinSortType = ArgMaxMinSortType::VALUE;
     uint32_t topK = 1;
+    size_t minSortSize = 0;  // lower bound of the length of the sort axis when it is dynamic
     uint32_t outputs_num = 1;
     bool values_first = false;
     bool stable = false;

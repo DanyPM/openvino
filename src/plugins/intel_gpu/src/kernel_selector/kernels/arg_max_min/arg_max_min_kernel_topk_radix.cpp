@@ -185,7 +185,7 @@ bool ArgMaxMinKernelTopKRadix::Validate(const Params& p) const {
     }
 
     // Static empty rows must not reach chunk sizing; dynamic shapes may still use zero placeholders.
-    if (GetSortSize(params) < 2 || (!params.has_dynamic_tensors() && GetOperationNumber(params) == 0)) {
+    if ((!IsSortSizeDynamic(params) && GetSortSize(params) < 2) || (!params.has_dynamic_tensors() && GetOperationNumber(params) == 0)) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
 
@@ -265,6 +265,10 @@ JitConstants ArgMaxMinKernelTopKRadix::GetJitConstants(const arg_max_min_params&
         jit.AddConstant(MakeJitConstant("OPERATION_NUM", GetOperationNumber(params)));
     }
 
+    if (IsSortSizeDynamic(params)) {
+        jit.AddConstant(MakeJitConstant("DYNAMIC_SORT_SIZE", 1));
+    }
+
     if (params.argMaxMinSortType == ArgMaxMinSortType::VALUE) {
         jit.AddConstant(MakeJitConstant("SORT_BY_VALUE", 1));
     }
@@ -326,7 +330,8 @@ KernelsData ArgMaxMinKernelTopKRadix::GetKernelsData(const Params& params) const
 
 KernelsPriority ArgMaxMinKernelTopKRadix::GetKernelsPriority(const Params& p) const {
     const auto& params = static_cast<const arg_max_min_params&>(p);
-    const size_t sort_size = GetSortSize(params);
+    // The length of a dynamic sort axis is estimated as the larger of its lower bound and K, the smallest length the TopK specification allows.
+    const size_t sort_size = IsSortSizeDynamic(params) ? std::max<size_t>(params.topK, params.minSortSize) : GetSortSize(params);
 
     // Radix sort excels at large sort sizes with large k (e.g., N=8400+, k=300).
     // For small sort sizes, and for k=1 (pure argmax/argmin) below 1024 values,
