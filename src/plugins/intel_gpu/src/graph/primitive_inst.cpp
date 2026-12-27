@@ -703,7 +703,15 @@ void primitive_inst::update_shape() {
 
     _impl_params->memory_deps = memory_deps;
 
+    const auto prev_output_size = _impl_params->output_size;
+    const auto prev_img_size = _impl_params->img_size;
     auto new_layouts = get_node().type()->calc_output_layouts(*_node, *_impl_params);
+    // calc_output_layouts() of prior_box also updates output_size and img_size. They can change while all layouts stay the same, and
+    // the impl that contains them is selected again only when SHAPE_CHANGED is set.
+    if (_impl_params->output_size != prev_output_size || _impl_params->img_size != prev_img_size) {
+        set_flag(ExecutionFlags::SHAPE_CHANGED);
+    }
+
     for (size_t idx = 0; idx != new_layouts.size(); ++idx) {
         auto& new_layout = new_layouts[idx];
         auto new_pshape = new_layout.get_partial_shape();

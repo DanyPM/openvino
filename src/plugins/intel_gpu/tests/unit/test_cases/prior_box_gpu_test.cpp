@@ -299,4 +299,105 @@ INSTANTIATE_TEST_SUITE_P(
             0.1, 0.2, 0.3, 0.4, 0.1, 0.2, 0.3, 0.4, 0.1, 0.2, 0.3, 0.4
         })));
 #endif
+
+struct prior_box_sizes {
+    std::vector<int64_t> output_size;
+    std::vector<int64_t> image_size;
+};
+
+// Both items must give the same output layout. With static_sizes the descriptor defines the sizes, otherwise they are read from the
+// inputs. A network with a single primitive that runs once gives the expected values.
+void test_prior_box_same_layouts(const std::vector<prior_box_sizes>& p, bool static_sizes) {
+    auto& engine = get_test_engine();
+    const auto size_layout = layout{ov::PartialShape{2}, data_types::i64, format::bfyx};
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(!static_sizes));
+
+    auto add_prior_box = [&](topology& topology, const std::string& suffix, const prior_box_sizes& sizes) {
+        topology.add(input_layout("output_size" + suffix, size_layout));
+        topology.add(input_layout("image_size" + suffix, size_layout));
+        const auto output_size = static_sizes ? tensor{spatial(sizes.output_size[0], sizes.output_size[1])} : tensor{};
+        const auto image_size = static_sizes ? tensor{spatial(sizes.image_size[0], sizes.image_size[1])} : tensor{};
+        topology.add(prior_box("prior_box" + suffix,
+                               {input_info("output_size" + suffix), input_info("image_size" + suffix)},
+                               output_size,
+                               image_size,
+                               {16.0f},
+                               {},
+                               {2.0f},
+                               true,
+                               false,
+                               {0.1f, 0.1f, 0.2f, 0.2f},
+                               0.0f,
+                               0.5f,
+                               false,
+                               {},
+                               {},
+                               {},
+                               true));
+    };
+    auto set_inputs = [&](network& network, const std::string& suffix, const prior_box_sizes& sizes) {
+        auto output_size_mem = engine.allocate_memory(size_layout);
+        auto image_size_mem = engine.allocate_memory(size_layout);
+        set_values(output_size_mem, sizes.output_size);
+        set_values(image_size_mem, sizes.image_size);
+        network.set_input_data("output_size" + suffix, output_size_mem);
+        network.set_input_data("image_size" + suffix, image_size_mem);
+    };
+    auto read_output = [](const network_output& output) {
+        cldnn::mem_lock<float, mem_lock_type::read> ptr(output.get_memory(), get_test_stream());
+        return std::vector<float>(ptr.begin(), ptr.begin() + output.get_layout().count());
+    };
+
+    ASSERT_EQ(p.size(), 2u);
+    std::vector<std::vector<float>> expected;
+    std::vector<layout> expected_layouts;
+    for (const auto& sizes : p) {
+        topology topology;
+        add_prior_box(topology, "", sizes);
+        network network(engine, topology, config);
+        set_inputs(network, "", sizes);
+        const auto outputs = network.execute();
+        expected.push_back(read_output(outputs.at("prior_box")));
+        expected_layouts.push_back(outputs.at("prior_box").get_layout());
+    }
+    ASSERT_EQ(expected_layouts[0], expected_layouts[1]);
+    ASSERT_NE(expected[0], expected[1]);
+
+    {
+        SCOPED_TRACE("two primitives in one network");
+        topology topology;
+        add_prior_box(topology, "0", p[0]);
+        add_prior_box(topology, "1", p[1]);
+        network network(engine, topology, config);
+        set_inputs(network, "0", p[0]);
+        set_inputs(network, "1", p[1]);
+        const auto outputs = network.execute();
+        ASSERT_EQ(read_output(outputs.at("prior_box0")), expected[0]);
+        ASSERT_EQ(read_output(outputs.at("prior_box1")), expected[1]);
+    }
+    if (!static_sizes) {
+        SCOPED_TRACE("one primitive, consecutive inferences");
+        topology topology;
+        add_prior_box(topology, "", p[0]);
+        network network(engine, topology, config);
+        for (const size_t i : {0, 1, 0}) {
+            set_inputs(network, "", p[i]);
+            ASSERT_EQ(read_output(network.execute().at("prior_box")), expected[i]) << "item " << i;
+        }
+    }
+}
+
+TEST(prior_box_gpu, runtime_image_size_same_layouts) {
+    test_prior_box_same_layouts({{{4, 6}, {100, 150}}, {{4, 6}, {200, 120}}}, false);
+}
+
+TEST(prior_box_gpu, runtime_output_size_same_layouts) {
+    test_prior_box_same_layouts({{{4, 6}, {100, 150}}, {{6, 4}, {100, 150}}}, false);
+}
+
+TEST(prior_box_gpu, static_output_size_same_layouts) {
+    test_prior_box_same_layouts({{{4, 6}, {100, 150}}, {{6, 4}, {100, 150}}}, true);
+}
 }  // namespace

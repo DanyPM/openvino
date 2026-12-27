@@ -195,6 +195,8 @@ struct prior_box : public primitive_base<prior_box> {
 
     size_t hash() const override {
         size_t seed = primitive::hash();
+        seed = hash_combine(seed, output_size.spatial[0]);
+        seed = hash_combine(seed, output_size.spatial[1]);
         seed = hash_combine(seed, img_size.spatial[0]);
         seed = hash_combine(seed, img_size.spatial[1]);
 
@@ -234,7 +236,8 @@ struct prior_box : public primitive_base<prior_box> {
         auto rhs_casted = downcast<const prior_box>(rhs);
 
         #define cmp_fields(name) name == rhs_casted.name
-        return cmp_fields(img_size) &&
+        return cmp_fields(output_size) &&
+               cmp_fields(img_size) &&
                cmp_fields(min_sizes) &&
                cmp_fields(max_sizes) &&
                cmp_fields(aspect_ratios) &&

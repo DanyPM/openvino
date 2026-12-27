@@ -20,6 +20,9 @@ size_t kernel_impl_params::hash() const {
     for (const auto& out : output_layouts) {
         seed = hash_combine(seed, out.hash() * prime_number);
     }
+    // Kernels of prior_box contain these sizes, which its descriptor and layouts do not define when they are runtime inputs
+    seed = hash_range(seed, output_size.begin(), output_size.end());
+    seed = hash_range(seed, img_size.begin(), img_size.end());
 
     // hash for fused prims
     for (const auto& fd : fused_desc) {
@@ -57,6 +60,10 @@ bool kernel_impl_params::operator==(const kernel_impl_params& rhs) const {
         if (output_layouts[i] != rhs.output_layouts[i]) {
             return false;
         }
+    }
+
+    if (output_size != rhs.output_size || img_size != rhs.img_size) {
+        return false;
     }
 
     if (fused_desc.size() != rhs.fused_desc.size()) {

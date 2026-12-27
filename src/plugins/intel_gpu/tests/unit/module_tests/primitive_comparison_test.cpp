@@ -11,6 +11,7 @@
 #include <intel_gpu/primitives/gather.hpp>
 #include <intel_gpu/primitives/permute.hpp>
 #include <intel_gpu/primitives/dynamic_quantize.hpp>
+#include <intel_gpu/primitives/prior_box.hpp>
 
 namespace cldnn {
 // For gtest NE compare, class defines only `==` operator. Required when building using C++20
@@ -131,6 +132,21 @@ TEST(primitive_comparison, dynamic_quantize_innermost_size) {
     ASSERT_EQ(dq_prim, dq_prim_eq);
     ASSERT_NE(dq_prim, dq_prim_innermost);
     ASSERT_NE(dq_prim.hash(), dq_prim_innermost.hash());
+}
+
+TEST(primitive_comparison, prior_box_output_size) {
+    auto make_prior_box = [](const primitive_id& id, const tensor& output_size) {
+        return prior_box(id, {input_info("output_size"), input_info("image_size")}, output_size, tensor{spatial(100, 150)}, {16.0f}, {}, {2.0f}, true, false,
+                         {0.1f, 0.1f, 0.2f, 0.2f}, 0.0f, 0.5f, false, {}, {}, {}, true);
+    };
+    auto prior_box_prim = make_prior_box("prior_box", tensor{spatial(4, 6)});
+    auto prior_box_prim_eq = make_prior_box("prior_box_eq", tensor{spatial(4, 6)});
+    // Both grids have 24 cells, so the output layouts are the same
+    auto prior_box_prim_size = make_prior_box("prior_box", tensor{spatial(6, 4)});
+
+    ASSERT_EQ(prior_box_prim, prior_box_prim_eq);
+    ASSERT_NE(prior_box_prim, prior_box_prim_size);
+    ASSERT_NE(prior_box_prim.hash(), prior_box_prim_size.hash());
 }
 
 TEST(primitive_comparison, reorder_weights) {
