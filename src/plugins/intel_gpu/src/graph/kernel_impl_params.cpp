@@ -20,6 +20,8 @@ size_t kernel_impl_params::hash() const {
     for (const auto& out : output_layouts) {
         seed = hash_combine(seed, out.hash() * prime_number);
     }
+    // Static kernels of resample contain the scales, which its descriptor and layouts do not define when they come from an input
+    seed = hash_range(seed, resample_scales.begin(), resample_scales.end());
 
     // hash for fused prims
     for (const auto& fd : fused_desc) {
@@ -57,6 +59,10 @@ bool kernel_impl_params::operator==(const kernel_impl_params& rhs) const {
         if (output_layouts[i] != rhs.output_layouts[i]) {
             return false;
         }
+    }
+
+    if (resample_scales != rhs.resample_scales) {
+        return false;
     }
 
     if (fused_desc.size() != rhs.fused_desc.size()) {

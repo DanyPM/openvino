@@ -10,6 +10,9 @@
 #include <string>
 
 namespace cldnn {
+/// @brief Sets resample_scales of @p params from the scales input if the descriptor does not define the scales and memory_deps has the input.
+void update_resample_scales(kernel_impl_params& params);
+
 template <>
 struct typed_program_node<resample> : public typed_program_node_base<resample> {
     using parent = typed_program_node_base<resample>;
@@ -28,6 +31,13 @@ public:
             return {};
         }
         return {1, 2};
+    }
+
+    using parent::get_kernel_impl_params;
+    std::unique_ptr<kernel_impl_params> get_kernel_impl_params(const std::vector<layout>& in_layouts, const std::vector<layout>& out_layouts) const override {
+        auto params = parent::get_kernel_impl_params(in_layouts, out_layouts);
+        update_resample_scales(*params);
+        return params;
     }
 };
 

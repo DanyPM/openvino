@@ -3852,3 +3852,142 @@ TEST(resample_gpu_dynamic, feature_axis_uses_static_impl) {
     test_resample_dynamic_vs_static({InterpMode::NEAREST, CalcMode::SCALES, CoordMode::ASYMMETRIC, NearestMode::FLOOR, {}, {2.f, 2.f}, {1, 2},
                                      data_types::f32, format::bfyx, {1, 16, -1}, shapes_1d, false}, rg);
 }
+
+namespace {
+// Both scales give the same 8x8 output for a 16x16 input, so only the values of the scales input differ. The expected values come from
+// networks where the descriptor defines the scales.
+class resample_scales_input_test : public ::testing::Test {
+protected:
+    const std::vector<std::vector<float>> scales = {{0.5f, 0.5f}, {0.56f, 0.56f}};
+    const std::vector<int64_t> axes = {2, 3};
+    const ov::PartialShape static_shape{1, 4, 16, 16};
+    const ov::PartialShape dynamic_shape{-1, 4, -1, -1};
+    memory::ptr input;
+    memory::ptr sizes;
+    std::vector<memory::ptr> scales_mem;
+    std::vector<std::vector<float>> expected;
+    ExecutionConfig config;
+
+    void SetUp() override {
+        auto& engine = get_test_engine();
+        config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+        tests::random_generator rg(GET_SUITE_NAME);
+        input = engine.allocate_memory(layout{static_shape, data_types::f32, format::bfyx});
+        set_values(input, rg.generate_random_1d<float>(input->count(), -1, 1));
+        sizes = engine.allocate_memory(layout{ov::PartialShape{2}, data_types::i64, format::bfyx});
+        set_values<int64_t>(sizes, {1, 1});
+
+        for (const auto& values : scales) {
+            scales_mem.push_back(engine.allocate_memory(layout{ov::PartialShape{2}, data_types::f32, format::bfyx}));
+            set_values(scales_mem.back(), values);
+
+            topology topology;
+            topology.add(input_layout("input", input->get_layout()));
+            topology.add(resample("interp",
+                                  input_info("input"),
+                                  {},
+                                  values,
+                                  axes,
+                                  {},
+                                  {},
+                                  0,
+                                  -0.75f,
+                                  InterpMode::LINEAR_ONNX,
+                                  CalcMode::SCALES,
+                                  CoordMode::HALF_PIXEL,
+                                  NearestMode::ROUND_PREFER_FLOOR));
+            network network(engine, topology, config);
+            network.set_input_data("input", input);
+            expected.push_back(read_output(network.execute().at("interp")));
+        }
+        ASSERT_NE(expected[0], expected[1]);
+    }
+
+    static std::vector<float> read_output(const network_output& output) {
+        cldnn::mem_lock<float, mem_lock_type::read> ptr(output.get_memory(), get_test_stream());
+        return std::vector<float>(ptr.begin(), ptr.begin() + output.get_layout().count());
+    }
+
+    void add_resample(topology& topology, const std::string& suffix) const {
+        topology.add(resample("interp" + suffix,
+                              input_info("input"),
+                              input_info("sizes"),
+                              input_info("scales" + suffix),
+                              axes,
+                              {},
+                              {},
+                              0,
+                              -0.75f,
+                              InterpMode::LINEAR_ONNX,
+                              CalcMode::SCALES,
+                              CoordMode::HALF_PIXEL,
+                              NearestMode::ROUND_PREFER_FLOOR));
+    }
+
+    void check(const network_output& output, size_t i) const {
+        ASSERT_EQ(output.get_layout().get_partial_shape(), ov::PartialShape({1, 4, 8, 8}));
+        const auto actual = read_output(output);
+        ASSERT_EQ(actual.size(), expected[i].size());
+        for (size_t j = 0; j < actual.size(); ++j) {
+            ASSERT_NEAR(actual[j], expected[i][j], 1e-5f) << "scales " << i << ", j = " << j;
+        }
+    }
+
+    void test_two_primitives(const ov::PartialShape& input_shape, bool constant_scales) {
+        auto& engine = get_test_engine();
+        topology topology;
+        topology.add(input_layout("input", layout{input_shape, data_types::f32, format::bfyx}));
+        topology.add(input_layout("sizes", sizes->get_layout()));
+        for (size_t i = 0; i < scales.size(); ++i) {
+            const auto suffix = std::to_string(i);
+            if (constant_scales) {
+                topology.add(data("scales" + suffix, scales_mem[i]));
+            } else {
+                topology.add(input_layout("scales" + suffix, scales_mem[i]->get_layout()));
+            }
+            add_resample(topology, suffix);
+        }
+        network network(engine, topology, config);
+        network.set_input_data("input", input);
+        network.set_input_data("sizes", sizes);
+        for (size_t i = 0; i < scales.size() && !constant_scales; ++i) {
+            network.set_input_data("scales" + std::to_string(i), scales_mem[i]);
+        }
+        const auto outputs = network.execute();
+        for (size_t i = 0; i < scales.size(); ++i) {
+            ASSERT_NO_FATAL_FAILURE(check(outputs.at("interp" + std::to_string(i)), i));
+        }
+    }
+};
+}  // namespace
+
+TEST_F(resample_scales_input_test, two_primitives_runtime_scales) {
+    test_two_primitives(dynamic_shape, false);
+}
+
+TEST_F(resample_scales_input_test, two_primitives_constant_scales) {
+    test_two_primitives(dynamic_shape, true);
+}
+
+// All layouts are known at build time, so both kernels are compiled with the program
+TEST_F(resample_scales_input_test, two_static_primitives_constant_scales) {
+    test_two_primitives(static_shape, true);
+}
+
+TEST_F(resample_scales_input_test, one_primitive_consecutive_inferences) {
+    auto& engine = get_test_engine();
+    topology topology;
+    topology.add(input_layout("input", layout{dynamic_shape, data_types::f32, format::bfyx}));
+    topology.add(input_layout("sizes", sizes->get_layout()));
+    topology.add(input_layout("scales", scales_mem[0]->get_layout()));
+    add_resample(topology, "");
+    network network(engine, topology, config);
+    network.set_input_data("input", input);
+    network.set_input_data("sizes", sizes);
+    for (const size_t i : {0, 1, 0}) {
+        network.set_input_data("scales", scales_mem[i]);
+        ASSERT_NO_FATAL_FAILURE(check(network.execute().at("interp"), i));
+    }
+}

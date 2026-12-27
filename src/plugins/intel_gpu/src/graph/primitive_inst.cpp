@@ -703,7 +703,14 @@ void primitive_inst::update_shape() {
 
     _impl_params->memory_deps = memory_deps;
 
+    const auto prev_resample_scales = _impl_params->resample_scales;
     auto new_layouts = get_node().type()->calc_output_layouts(*_node, *_impl_params);
+    // calc_output_layouts() of resample also updates resample_scales. Different scales can give the same layouts, and the impl that
+    // contains them is selected again only when SHAPE_CHANGED is set.
+    if (_impl_params->resample_scales != prev_resample_scales) {
+        set_flag(ExecutionFlags::SHAPE_CHANGED);
+    }
+
     for (size_t idx = 0; idx != new_layouts.size(); ++idx) {
         auto& new_layout = new_layouts[idx];
         auto new_pshape = new_layout.get_partial_shape();

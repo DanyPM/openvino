@@ -78,6 +78,9 @@ struct kernel_impl_params final {
     std::vector<size_t> output_size;
     std::vector<size_t> img_size;
 
+    // Scales that resample reads from its scales input, empty when its descriptor defines them or when the input is not known yet.
+    std::vector<float> resample_scales;
+
     std::map<size_t, size_t> in_port_to_shape_info_offset;
     std::map<size_t, size_t> out_port_to_shape_info_offset;
 

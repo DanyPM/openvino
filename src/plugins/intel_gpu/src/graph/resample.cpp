@@ -46,6 +46,17 @@ void rebind_onednn_reuse_optimized_dst_if_needed(primitive_inst& inst) {
 
 }  // namespace
 
+void update_resample_scales(kernel_impl_params& params) {
+    const auto desc = params.typed_desc<resample>();
+    if (desc->shape_calc_mode != resample::InterpolateOp::ShapeCalcMode::SCALES || !desc->scales.empty()) {
+        return;
+    }
+    const auto scales_mem = params.memory_deps.find(desc->scales_port);
+    if (scales_mem != params.memory_deps.end()) {
+        params.resample_scales = read_vector<float>(scales_mem->second, params.get_stream());
+    }
+}
+
 layout resample_inst::calc_output_layout(const resample_node& node, const kernel_impl_params& impl_param) {
     auto desc = impl_param.typed_desc<resample>();
     auto input_layout = impl_param.get_input_layout();
@@ -167,6 +178,7 @@ static std::vector<layout> calc_output_layouts(const resample_node& /*node*/, co
 template <typename ShapeType>
 std::vector<layout> resample_inst::calc_output_layouts(const resample_node& node, const kernel_impl_params& impl_param) {
     using Mode = ov::op::util::InterpolateBase::InterpolateMode;
+    update_resample_scales(const_cast<kernel_impl_params&>(impl_param));
     auto desc = impl_param.typed_desc<resample>();
     if (desc->operation_type == Mode::BILINEAR_PILLOW || desc->operation_type == Mode::BICUBIC_PILLOW) {
         return v11::calc_output_layouts<ShapeType>(node, impl_param);
