@@ -5,7 +5,9 @@
 #include <set>
 #include <type_traits>
 #include <test_utils/test_utils.h>
+#include "random_generator.hpp"
 
+#include <intel_gpu/primitives/data.hpp>
 #include <intel_gpu/primitives/dft.hpp>
 #include <vector>
 
@@ -2085,6 +2087,153 @@ TEST(dft_gpu_test, irdft_output_shape) {
             ASSERT_NEAR(expected_values[i], output_ptr[i], getThreshold<T>(type));
         }
     }
+}
+
+struct dft_runtime_params {
+    std::vector<int64_t> axes;
+    std::vector<int64_t> signal_size;
+};
+
+// Runs dft primitives that read the axes and/or the signal size from inputs. Both items of p must give the same output layout and have the
+// same constant parameters, so only the values of these inputs differ between primitives and between inferences. The
+// expected values come from networks where the descriptor defines the axes and the signal size.
+void test_dft_runtime_params(dft_type type,
+                             const ov::Shape& input_shape,
+                             const ov::Shape& output_shape,
+                             const std::vector<dft_runtime_params>& p,
+                             bool constant_axes,
+                             bool constant_signal_size) {
+    auto& engine = get_test_engine();
+    const auto input_format = format::get_default_format(input_shape.size());
+    const auto input = engine.allocate_memory(layout{ov::PartialShape(input_shape), data_types::f32, input_format});
+    tests::random_generator rg(GET_SUITE_NAME);
+    set_values(input, rg.generate_random_1d<float>(ov::shape_size(input_shape), -1, 1));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    auto read_output = [](const network_output& output) {
+        const auto count = output.get_layout().count();
+        cldnn::mem_lock<float, mem_lock_type::read> ptr(output.get_memory(), get_test_stream());
+        return std::vector<float>(ptr.begin(), ptr.begin() + count);
+    };
+    auto i64_memory = [&](const std::vector<int64_t>& values) {
+        auto mem = engine.allocate_memory(layout{ov::PartialShape{static_cast<int64_t>(values.size())}, data_types::i64, format::bfyx});
+        set_values(mem, values);
+        return mem;
+    };
+
+    std::vector<std::vector<float>> expected;
+    for (const auto& item : p) {
+        topology topology;
+        topology.add(input_layout("input", input->get_layout()));
+        topology.add(dft("dft", input_info("input"), item.axes, item.signal_size, output_shape, type.direction, type.mode));
+        network network(engine, topology, config);
+        network.set_input_data("input", input);
+        expected.push_back(read_output(network.execute().at("dft")));
+    }
+    ASSERT_EQ(p.size(), 2u);
+    ASSERT_NE(expected[0], expected[1]);
+
+    auto add_dft = [&](topology& topology, const std::string& suffix, const dft_runtime_params& item) {
+        const auto axes_layout = layout{ov::PartialShape{static_cast<int64_t>(item.axes.size())}, data_types::i64, format::bfyx};
+        if (constant_axes) {
+            topology.add(data("axes" + suffix, i64_memory(item.axes)));
+        } else {
+            topology.add(input_layout("axes" + suffix, axes_layout));
+        }
+        if (constant_signal_size) {
+            topology.add(data("signal_size" + suffix, i64_memory(item.signal_size)));
+        } else {
+            topology.add(input_layout("signal_size" + suffix, axes_layout));
+        }
+        topology.add(dft("dft" + suffix,
+                         input_info("input"),
+                         input_info("axes" + suffix),
+                         input_info("signal_size" + suffix),
+                         constant_axes ? item.axes : std::vector<int64_t>{},
+                         constant_signal_size ? item.signal_size : std::vector<int64_t>{},
+                         type.direction,
+                         type.mode));
+    };
+    auto set_inputs = [&](network& network, const std::string& suffix, const dft_runtime_params& item) {
+        if (!constant_axes) {
+            network.set_input_data("axes" + suffix, i64_memory(item.axes));
+        }
+        if (!constant_signal_size) {
+            network.set_input_data("signal_size" + suffix, i64_memory(item.signal_size));
+        }
+    };
+    auto check = [&](const network_output& output, size_t i) {
+        ASSERT_EQ(output.get_layout().get_shape(), output_shape);
+        const auto actual = read_output(output);
+        ASSERT_EQ(actual.size(), expected[i].size());
+        for (size_t j = 0; j < actual.size(); ++j) {
+            ASSERT_NEAR(actual[j], expected[i][j], 1e-4f) << "item " << i << ", j = " << j;
+        }
+    };
+    const auto dynamic_input = layout{ov::PartialShape::dynamic(input_shape.size()), data_types::f32, input_format};
+
+    {
+        SCOPED_TRACE("two primitives in one network");
+        topology topology;
+        topology.add(input_layout("input", dynamic_input));
+        add_dft(topology, "0", p[0]);
+        add_dft(topology, "1", p[1]);
+        network network(engine, topology, config);
+        network.set_input_data("input", input);
+        set_inputs(network, "0", p[0]);
+        set_inputs(network, "1", p[1]);
+        const auto outputs = network.execute();
+        ASSERT_NO_FATAL_FAILURE(check(outputs.at("dft0"), 0));
+        ASSERT_NO_FATAL_FAILURE(check(outputs.at("dft1"), 1));
+    }
+    {
+        SCOPED_TRACE("one primitive, consecutive inferences");
+        topology topology;
+        topology.add(input_layout("input", dynamic_input));
+        add_dft(topology, "", p[0]);
+        network network(engine, topology, config);
+        network.set_input_data("input", input);
+        for (const size_t i : {0, 1, 0}) {
+            set_inputs(network, "", p[i]);
+            ASSERT_NO_FATAL_FAILURE(check(network.execute().at("dft"), i));
+        }
+    }
+    {
+        SCOPED_TRACE("two static primitives, constant inputs that the descriptor does not define");
+        topology topology;
+        topology.add(input_layout("input", input->get_layout()));
+        for (size_t i = 0; i < p.size(); ++i) {
+            const auto suffix = std::to_string(i);
+            topology.add(data("axes" + suffix, i64_memory(p[i].axes)));
+            topology.add(data("signal_size" + suffix, i64_memory(p[i].signal_size)));
+            topology.add(
+                dft("dft" + suffix, input_info("input"), input_info("axes" + suffix), input_info("signal_size" + suffix), {}, {}, type.direction, type.mode));
+        }
+        network network(engine, topology, config);
+        network.set_input_data("input", input);
+        const auto outputs = network.execute();
+        ASSERT_NO_FATAL_FAILURE(check(outputs.at("dft0"), 0));
+        ASSERT_NO_FATAL_FAILURE(check(outputs.at("dft1"), 1));
+    }
+}
+
+TEST(dft_gpu_test, runtime_axes_same_layouts) {
+    test_dft_runtime_params(DFT, {4, 6, 6, 2}, {4, 6, 6, 2}, {{{1}, {6}}, {{2}, {6}}}, false, false);
+}
+
+TEST(dft_gpu_test, runtime_axes_constant_signal_size) {
+    test_dft_runtime_params(DFT, {4, 6, 6, 2}, {4, 6, 6, 2}, {{{1}, {6}}, {{2}, {6}}}, false, true);
+}
+
+// RDFT gives size / 2 + 1 elements, so signal sizes 8 and 9 have the same output shape
+TEST(dft_gpu_test, rdft_runtime_signal_size_same_layouts) {
+    test_dft_runtime_params(RDFT, {2, 3, 4, 16}, {2, 3, 4, 5, 2}, {{{3}, {8}}, {{3}, {9}}}, false, false);
+}
+
+TEST(dft_gpu_test, rdft_runtime_signal_size_constant_axes) {
+    test_dft_runtime_params(RDFT, {2, 3, 4, 16}, {2, 3, 4, 5, 2}, {{{3}, {8}}, {{3}, {9}}}, true, false);
 }
 
 }  // namespace

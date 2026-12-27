@@ -703,7 +703,15 @@ void primitive_inst::update_shape() {
 
     _impl_params->memory_deps = memory_deps;
 
+    const auto prev_dft_axes = _impl_params->dft_axes;
+    const auto prev_dft_signal_size = _impl_params->dft_signal_size;
     auto new_layouts = get_node().type()->calc_output_layouts(*_node, *_impl_params);
+    // calc_output_layouts() of dft also updates dft_axes and dft_signal_size. They can change while all layouts stay the same, and the
+    // impl that contains them is selected again only when SHAPE_CHANGED is set.
+    if (_impl_params->dft_axes != prev_dft_axes || _impl_params->dft_signal_size != prev_dft_signal_size) {
+        set_flag(ExecutionFlags::SHAPE_CHANGED);
+    }
+
     for (size_t idx = 0; idx != new_layouts.size(); ++idx) {
         auto& new_layout = new_layouts[idx];
         auto new_pshape = new_layout.get_partial_shape();

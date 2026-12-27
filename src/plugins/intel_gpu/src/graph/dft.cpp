@@ -15,6 +15,18 @@
 namespace cldnn {
 GPU_DEFINE_PRIMITIVE_TYPE_ID(dft)
 
+void update_dft_axes_and_signal_size(kernel_impl_params& params) {
+    const auto desc = params.typed_desc<dft>();
+    const auto axes_mem = params.memory_deps.find(1);
+    if (desc->axes.empty() && axes_mem != params.memory_deps.end()) {
+        params.dft_axes = read_vector<int64_t>(axes_mem->second, params.get_stream());
+    }
+    const auto signal_size_mem = params.memory_deps.find(2);
+    if (desc->signal_size.empty() && signal_size_mem != params.memory_deps.end()) {
+        params.dft_signal_size = read_vector<int64_t>(signal_size_mem->second, params.get_stream());
+    }
+}
+
 layout dft_inst::calc_output_layout(dft_node const& node, kernel_impl_params const& impl_param) {
     const auto primitive = impl_param.typed_desc<dft>();
     const auto input_layout = impl_param.get_input_layout();
@@ -53,6 +65,8 @@ std::vector<layout> dft_inst::calc_output_layouts(dft_node const& /*node*/, kern
         layouts.push_back(layout{primitive->output_shape, dt, output_format});
         return layouts;
     }
+
+    update_dft_axes_and_signal_size(const_cast<kernel_impl_params&>(impl_param));
 
     const auto& input1_layout = impl_param.get_input_layout(1);
 

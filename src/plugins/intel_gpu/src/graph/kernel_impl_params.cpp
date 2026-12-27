@@ -20,6 +20,9 @@ size_t kernel_impl_params::hash() const {
     for (const auto& out : output_layouts) {
         seed = hash_combine(seed, out.hash() * prime_number);
     }
+    // Kernels of dft contain the axes and the signal size, which its descriptor and layouts do not define when they come from inputs
+    seed = hash_range(seed, dft_axes.begin(), dft_axes.end());
+    seed = hash_range(seed, dft_signal_size.begin(), dft_signal_size.end());
 
     // hash for fused prims
     for (const auto& fd : fused_desc) {
@@ -57,6 +60,10 @@ bool kernel_impl_params::operator==(const kernel_impl_params& rhs) const {
         if (output_layouts[i] != rhs.output_layouts[i]) {
             return false;
         }
+    }
+
+    if (dft_axes != rhs.dft_axes || dft_signal_size != rhs.dft_signal_size) {
+        return false;
     }
 
     if (fused_desc.size() != rhs.fused_desc.size()) {

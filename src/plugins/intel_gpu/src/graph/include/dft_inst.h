@@ -5,10 +5,16 @@
 #pragma once
 
 #include <intel_gpu/primitives/dft.hpp>
+#include <memory>
+#include <vector>
 
 #include "primitive_inst.h"
 
 namespace cldnn {
+/// @brief Sets dft_axes and dft_signal_size of @p params from the inputs, for each one that the descriptor does not define and
+/// memory_deps has.
+void update_dft_axes_and_signal_size(kernel_impl_params& params);
+
 template <>
 struct typed_program_node<dft> : public typed_program_node_base<dft> {
     using parent = typed_program_node_base<dft>;
@@ -24,6 +30,13 @@ public:
             return {1, 2};
         }
         return {1};
+    }
+
+    using parent::get_kernel_impl_params;
+    std::unique_ptr<kernel_impl_params> get_kernel_impl_params(const std::vector<layout>& in_layouts, const std::vector<layout>& out_layouts) const override {
+        auto params = parent::get_kernel_impl_params(in_layouts, out_layouts);
+        update_dft_axes_and_signal_size(*params);
+        return params;
     }
 };
 

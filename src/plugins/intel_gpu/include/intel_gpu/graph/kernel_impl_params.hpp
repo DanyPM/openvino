@@ -78,6 +78,10 @@ struct kernel_impl_params final {
     std::vector<size_t> output_size;
     std::vector<size_t> img_size;
 
+    // Axes and signal size that dft reads from its inputs, empty when its descriptor defines them or when the inputs are not known yet.
+    std::vector<int64_t> dft_axes;
+    std::vector<int64_t> dft_signal_size;
+
     std::map<size_t, size_t> in_port_to_shape_info_offset;
     std::map<size_t, size_t> out_port_to_shape_info_offset;
 
