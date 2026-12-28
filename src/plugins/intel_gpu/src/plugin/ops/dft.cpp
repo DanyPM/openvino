@@ -27,7 +27,12 @@ void createDft(ProgramBuilder& p,
     const auto layer_name = layer_type_name_ID(op);
     const auto& friendly_name = op->get_friendly_name();
 
-    if (op->is_dynamic() && p.use_new_shape_infer()) {
+    bool has_runtime_params = false;
+    for (size_t i = 1; i < op->get_input_size(); ++i) {
+        has_runtime_params |= !ov::is_type<ov::op::v0::Constant>(op->get_input_node_ptr(i));
+    }
+
+    if ((op->is_dynamic() || has_runtime_params) && p.use_new_shape_infer()) {
         std::vector<int64_t> axes;
         auto axes_constant = ov::as_type_ptr<ov::op::v0::Constant>(op->get_input_node_shared_ptr(1));
         if (axes_constant != nullptr) {

@@ -19,6 +19,7 @@
 #include "openvino/core/any.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/op/gated_delta_net.hpp"
 #include "openvino/op/grouped_matmul.hpp"
 #include "openvino/op/gru_sequence.hpp"
@@ -34,6 +35,7 @@
 #include "openvino/op/selective_ssm.hpp"
 #include "openvino/op/sparse_fill_empty_rows.hpp"
 #include "openvino/op/stft.hpp"
+#include "openvino/op/util/fft_base.hpp"
 #include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/plugin_config.hpp"
 #include "openvino/runtime/properties.hpp"
@@ -82,6 +84,12 @@ bool requires_new_shape_infer(const std::shared_ptr<ov::Node>& op) {
     }
 
     if (ov::is_type<ov::op::internal::DynamicQuantize>(op) || ov::is_type<ov::op::internal::RMS>(op)) {
+        return true;
+    }
+
+    // DFT and IDFT keep the shape of their data, so all shapes can be static while the axes are an input. Only the new shape
+    // inference gives the values of inputs to the primitive.
+    if (ov::is_type<ov::op::util::FFTBase>(op) && !ov::is_type<ov::op::v0::Constant>(op->get_input_node_ptr(1))) {
         return true;
     }
 

@@ -136,6 +136,12 @@ std::vector<layout> dft_inst::calc_output_layouts(dft_node const& /*node*/, kern
         }
     }
 
+    // The kernel contains the axes, so its selection has to wait for their values. The output layout stays dynamic until then, even
+    // when the output shape does not depend on them.
+    if (primitive->axes.empty() && memory_deps.count(1) == 0 && output_shapes[0].is_static()) {
+        output_shapes[0] = ShapeType::dynamic(output_shapes[0].rank());
+    }
+
     auto dt = primitive->get_output_data_type(0).value_or(impl_param.get_input_layout(0).data_type);
     format output_format = format::adjust_to_rank(input0_layout.format, output_shapes[0].size());
     layouts.push_back(layout{output_shapes[0], dt, output_format});

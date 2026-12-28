@@ -12,6 +12,12 @@
 #include <vector>
 #include <cmath>
 #include <complex>
+#include <algorithm>
+#include "openvino/core/model.hpp"
+#include "openvino/op/dft.hpp"
+#include "openvino/op/idft.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/runtime/core.hpp"
 
 using namespace cldnn;
 using namespace tests;
@@ -2383,6 +2389,61 @@ TEST(dft_gpu_test, irdft_dynamic_shapes_of_rank_3) {
             cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output, get_test_stream());
             for (size_t i = 0; i < expected.size(); ++i) {
                 ASSERT_NEAR(output_ptr[i], expected[i], 1e-4f) << "i = " << i;
+            }
+        }
+    }
+}
+
+// All shapes of the model are static and the axis is an input, which changes between the inferences of one request.
+TEST(dft_gpu_plugin, static_shapes_with_runtime_axes) {
+    const ov::Shape shape{2, 3, 4, 2};
+    const std::vector<size_t> strides{12, 4, 1};  // in complex values
+    constexpr double pi = 3.14159265358979323846;
+    std::vector<float> input_values(ov::shape_size(shape));
+    for (size_t i = 0; i < input_values.size(); ++i) {
+        input_values[i] = static_cast<float>((i * 7) % 11) - 5.f;
+    }
+
+    ov::Core core;
+    const auto device_name = get_engine_gpu_device_name();
+    for (const bool inverse : {false, true}) {
+        auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+        auto axes = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{1});
+        std::shared_ptr<ov::Node> dft;
+        if (inverse) {
+            dft = std::make_shared<ov::op::v7::IDFT>(data, axes);
+        } else {
+            dft = std::make_shared<ov::op::v7::DFT>(data, axes);
+        }
+        auto model = std::make_shared<ov::Model>(ov::OutputVector{dft}, ov::ParameterVector{data, axes});
+        auto request = core.compile_model(model, device_name, ov::hint::inference_precision(ov::element::f32)).create_infer_request();
+        for (const int64_t axis : {0, 1, 2, -1}) {
+            SCOPED_TRACE(testing::Message() << "inverse " << inverse << ", axis " << axis);
+            ov::Tensor data_tensor(ov::element::f32, shape);
+            std::copy(input_values.begin(), input_values.end(), data_tensor.data<float>());
+            ov::Tensor axes_tensor(ov::element::i64, ov::Shape{1});
+            axes_tensor.data<int64_t>()[0] = axis;
+            request.set_input_tensor(0, data_tensor);
+            request.set_input_tensor(1, axes_tensor);
+            request.infer();
+
+            const auto output = request.get_output_tensor();
+            ASSERT_EQ(output.get_shape(), shape);
+            const auto* output_values = output.data<const float>();
+            const size_t dim = axis < 0 ? 2 : static_cast<size_t>(axis);
+            const size_t length = shape[dim];
+            const size_t stride = strides[dim];
+            for (size_t i = 0; i < input_values.size() / 2; ++i) {
+                const size_t k = i / stride % length;
+                std::complex<double> sum = 0;
+                for (size_t n = 0; n < length; ++n) {
+                    const float* x = &input_values[(i - k * stride + n * stride) * 2];
+                    const double angle = (inverse ? 2 : -2) * pi * static_cast<double>(n * k) / static_cast<double>(length);
+                    sum += std::complex<double>(x[0], x[1]) * std::polar(1.0, angle);
+                }
+                sum /= inverse ? static_cast<double>(length) : 1.0;
+                ASSERT_NEAR(output_values[i * 2], sum.real(), 1e-4) << "i = " << i;
+                ASSERT_NEAR(output_values[i * 2 + 1], sum.imag(), 1e-4) << "i = " << i;
             }
         }
     }
