@@ -7,9 +7,15 @@
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/prior_box.hpp>
 #include <random>
+#include <utility>
 #include <vector>
 
 #include "test_utils.h"
+#include "openvino/core/model.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/prior_box.hpp"
+#include "openvino/runtime/core.hpp"
 
 using namespace cldnn;
 using namespace ::tests;
@@ -401,3 +407,64 @@ TEST(prior_box_gpu, static_output_size_same_layouts) {
     test_prior_box_same_layouts({{{4, 6}, {100, 150}}, {{6, 4}, {100, 150}}}, true);
 }
 }  // namespace
+
+// All shapes of the model are static, the grid is constant and not square, and the image size is an input.
+template <class PriorBoxOp>
+void test_runtime_image_size() {
+    constexpr int64_t grid_height = 2;
+    constexpr int64_t grid_width = 3;
+    constexpr float box_size = 16.f;
+
+    typename PriorBoxOp::Attributes attrs;
+    attrs.min_size = {box_size};
+    attrs.aspect_ratio = {1.f};
+    attrs.flip = false;
+    attrs.clip = false;
+    attrs.step = 0.f;
+    attrs.offset = 0.5f;
+    attrs.variance = {0.1f, 0.1f, 0.2f, 0.2f};
+    attrs.scale_all_sizes = true;
+
+    auto grid = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {grid_height, grid_width});
+    auto image = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{2});
+    auto prior_box = std::make_shared<PriorBoxOp>(grid, image, attrs);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{prior_box}, ov::ParameterVector{image});
+
+    ov::Core core;
+    auto request = core.compile_model(model, get_engine_gpu_device_name(), ov::hint::inference_precision(ov::element::f32)).create_infer_request();
+    for (const auto& [image_height, image_width] : std::vector<std::pair<int64_t, int64_t>>{{100, 150}, {200, 300}}) {
+        SCOPED_TRACE(testing::Message() << "image " << image_height << "x" << image_width);
+        ov::Tensor image_tensor(ov::element::i64, ov::Shape{2});
+        image_tensor.data<int64_t>()[0] = image_height;
+        image_tensor.data<int64_t>()[1] = image_width;
+        request.set_input_tensor(0, image_tensor);
+        request.infer();
+
+        const auto output = request.get_output_tensor();
+        constexpr size_t row_size = grid_height * grid_width * 4;
+        ASSERT_EQ(output.get_shape(), (ov::Shape{2, row_size}));
+        const auto* boxes = output.data<const float>();
+        for (int64_t h = 0; h < grid_height; ++h) {
+            for (int64_t w = 0; w < grid_width; ++w) {
+                const float x = (static_cast<float>(w) + 0.5f) / grid_width;
+                const float y = (static_cast<float>(h) + 0.5f) / grid_height;
+                const float half_width = box_size / 2 / static_cast<float>(image_width);
+                const float half_height = box_size / 2 / static_cast<float>(image_height);
+                const float expected[4] = {x - half_width, y - half_height, x + half_width, y + half_height};
+                for (size_t i = 0; i < 4; ++i) {
+                    const size_t index = (h * grid_width + w) * 4 + i;
+                    ASSERT_NEAR(boxes[index], expected[i], 1e-5f) << "h = " << h << ", w = " << w << ", i = " << i;
+                    ASSERT_NEAR(boxes[row_size + index], attrs.variance[i], 1e-6f) << "h = " << h << ", w = " << w << ", i = " << i;
+                }
+            }
+        }
+    }
+}
+
+TEST(prior_box_gpu_plugin, v0_static_shapes_with_runtime_image_size) {
+    test_runtime_image_size<ov::op::v0::PriorBox>();
+}
+
+TEST(prior_box_gpu_plugin, v8_static_shapes_with_runtime_image_size) {
+    test_runtime_image_size<ov::op::v8::PriorBox>();
+}

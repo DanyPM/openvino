@@ -19,6 +19,7 @@
 #include "openvino/core/any.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/op/gated_delta_net.hpp"
 #include "openvino/op/grouped_matmul.hpp"
 #include "openvino/op/gru_sequence.hpp"
@@ -29,6 +30,7 @@
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/paged_selective_ssm.hpp"
 #include "openvino/op/paged_sparse_attention.hpp"
+#include "openvino/op/prior_box.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/search_sorted.hpp"
 #include "openvino/op/selective_ssm.hpp"
@@ -82,6 +84,12 @@ bool requires_new_shape_infer(const std::shared_ptr<ov::Node>& op) {
     }
 
     if (ov::is_type<ov::op::internal::DynamicQuantize>(op) || ov::is_type<ov::op::internal::RMS>(op)) {
+        return true;
+    }
+
+    // The output shape of PriorBox does not depend on the image size, so all shapes can be static while the image size is an
+    // input. Only the new shape inference gives the values of inputs to the primitive.
+    if (ov::is_type_any_of<ov::op::v0::PriorBox, ov::op::v8::PriorBox>(op) && !ov::is_type<ov::op::v0::Constant>(op->get_input_node_ptr(1))) {
         return true;
     }
 
