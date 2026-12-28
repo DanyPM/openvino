@@ -6,9 +6,20 @@
 #include "intel_gpu/plugin/remote_context.hpp"
 #include "intel_gpu/plugin/variable_state.hpp"
 #include "intel_gpu/runtime/memory.hpp"
+#include "openvino/core/model.hpp"
+#include "openvino/op/add.hpp"
+#include "openvino/op/assign.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/multiply.hpp"
+#include "openvino/op/negative.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/read_value.hpp"
+#include "openvino/op/result.hpp"
+#include "openvino/runtime/core.hpp"
 #include "random_generator.hpp"
 #include "test_utils.h"
 
+#include <algorithm>
 #include <intel_gpu/primitives/activation.hpp>
 #include <intel_gpu/primitives/assign.hpp>
 #include <intel_gpu/primitives/data.hpp>
@@ -601,3 +612,40 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                          [](const ::testing::TestParamInfo<QueueTypes>& info) {
                              return info.param == QueueTypes::in_order ? std::string("in_order") : std::string("out_of_order");
                          });
+
+// Assign returns its input: here to an output of the model and to another operation.
+TEST(variable_gpu_plugin, output_of_assign_is_used) {
+    for (const bool is_static : {true, false}) {
+        SCOPED_TRACE(is_static ? "static shapes" : "dynamic shapes");
+        const ov::Shape shape{1, 3, 4};
+        const auto model_shape = is_static ? ov::PartialShape(shape) : ov::PartialShape{1, -1, 4};
+        const auto variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{model_shape, ov::element::f32, "variable"});
+        const auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, model_shape);
+        const auto read_value = std::make_shared<ov::op::v6::ReadValue>(ov::op::v0::Constant::create(ov::element::f32, shape, {0.f}), variable);
+        const auto three = ov::op::v0::Constant::create(ov::element::f32, {}, {3.f});
+        // The new state depends on the previous one, so the previous one is always read first
+        const auto new_state =
+            std::make_shared<ov::op::v0::Negative>(std::make_shared<ov::op::v1::Multiply>(input, std::make_shared<ov::op::v1::Add>(read_value, three)));
+        const auto assign = std::make_shared<ov::op::v6::Assign>(new_state, variable);
+        const auto tripled = std::make_shared<ov::op::v1::Multiply>(assign, three);
+        const auto model =
+            std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(assign), std::make_shared<ov::op::v0::Result>(tripled)},
+                                        ov::SinkVector{assign},
+                                        ov::ParameterVector{input});
+
+        ov::Core core;
+        auto request = core.compile_model(model, get_engine_gpu_device_name(), ov::hint::inference_precision(ov::element::f32)).create_infer_request();
+        float state = 0.f;
+        for (const float value : {1.f, 2.f, 3.f}) {
+            ov::Tensor tensor(ov::element::f32, shape);
+            std::fill_n(tensor.data<float>(), tensor.get_size(), value);
+            request.set_input_tensor(tensor);
+            request.infer();
+            state = -value * (state + 3.f);
+            for (size_t i = 0; i < tensor.get_size(); ++i) {
+                ASSERT_EQ(request.get_output_tensor(0).data<const float>()[i], state) << "input " << value << ", element " << i;
+                ASSERT_EQ(request.get_output_tensor(1).data<const float>()[i], 3.f * state) << "input " << value << ", element " << i;
+            }
+        }
+    }
+}
