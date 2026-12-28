@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <cmath>
+#include <complex>
 #include <set>
 #include <type_traits>
 #include <test_utils/test_utils.h>
 
+#include <intel_gpu/primitives/data.hpp>
 #include <intel_gpu/primitives/dft.hpp>
 #include <vector>
 
@@ -2087,4 +2090,152 @@ TEST(dft_gpu_test, irdft_output_shape) {
     }
 }
 
+// Transforms the last signal axis of shapes with fewer dimensions than the 4 of their format, with the new shape inference.
+// The axis is constant, or read from an input as a positive or a negative index.
+TEST(dft_gpu_test, dynamic_shapes_of_low_rank) {
+    enum class axis_source { constant, input, negative_input };
+    constexpr size_t batch = 3;
+    constexpr size_t length = 8;
+    constexpr double pi = 3.14159265358979323846;
+    auto& engine = get_test_engine();
+
+    for (const auto& type : {DFT, IDFT, RDFT}) {
+        const bool real = type.mode == dft_mode::real;
+        const bool inverse = type.direction == dft_direction::inverse;
+        for (const bool has_batch : {false, true}) {
+            const size_t batches = has_batch ? batch : 1;
+            const size_t values = real ? 1 : 2;
+            const size_t out_length = real ? length / 2 + 1 : length;
+
+            ov::Shape input_shape{length};
+            ov::Shape output_shape{out_length, 2};
+            if (has_batch) {
+                input_shape.insert(input_shape.begin(), batch);
+                output_shape.insert(output_shape.begin(), batch);
+            }
+            if (!real) {
+                input_shape.push_back(2);
+            }
+
+            std::vector<float> input_values(batches * length * values);
+            for (size_t i = 0; i < input_values.size(); ++i) {
+                input_values[i] = static_cast<float>((i * 7) % 11) - 5.f;
+            }
+            std::vector<float> expected;
+            for (size_t b = 0; b < batches; ++b) {
+                for (size_t k = 0; k < out_length; ++k) {
+                    std::complex<double> sum = 0;
+                    for (size_t n = 0; n < length; ++n) {
+                        const float* x = &input_values[(b * length + n) * values];
+                        const double angle = (inverse ? 2 : -2) * pi * static_cast<double>(n * k) / length;
+                        sum += std::complex<double>(x[0], real ? 0.f : x[1]) * std::polar(1.0, angle);
+                    }
+                    sum /= inverse ? static_cast<double>(length) : 1.0;
+                    expected.push_back(static_cast<float>(sum.real()));
+                    expected.push_back(static_cast<float>(sum.imag()));
+                }
+            }
+
+            for (const auto source : {axis_source::constant, axis_source::input, axis_source::negative_input}) {
+                SCOPED_TRACE(testing::Message() << "real " << real << ", inverse " << inverse << ", has_batch " << has_batch << ", axis source "
+                                                << static_cast<int>(source));
+                const auto input_format = format::get_default_format(input_shape.size());
+                auto input = engine.allocate_memory(layout{ov::PartialShape(input_shape), data_types::f32, input_format});
+                set_values(input, input_values);
+                const int64_t axis = has_batch ? 1 : 0;
+                auto axes = engine.allocate_memory(layout{ov::PartialShape{1}, data_types::i64, format::bfyx});
+                set_values<int64_t>(axes, {source == axis_source::negative_input ? -1 : axis});
+
+                topology topology;
+                topology.add(input_layout("input", layout{ov::PartialShape::dynamic(input_shape.size()), data_types::f32, input_format}));
+                if (source == axis_source::constant) {
+                    topology.add(data("axes", axes));
+                } else {
+                    topology.add(input_layout("axes", axes->get_layout()));
+                }
+                const auto constant_axes = source == axis_source::constant ? std::vector<int64_t>{axis} : std::vector<int64_t>{};
+                topology.add(dft("dft", input_info("input"), input_info("axes"), constant_axes, type.direction, type.mode));
+
+                ExecutionConfig config = get_test_default_config(engine);
+                config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+                network network(engine, topology, config);
+                network.set_input_data("input", input);
+                if (source != axis_source::constant) {
+                    network.set_input_data("axes", axes);
+                }
+                const auto output = network.execute().at("dft").get_memory();
+
+                ASSERT_EQ(output->get_layout().get_shape(), output_shape);
+                cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output, get_test_stream());
+                for (size_t i = 0; i < expected.size(); ++i) {
+                    ASSERT_NEAR(output_ptr[i], expected[i], 1e-4f) << "i = " << i;
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
+
+// The input is the transform of known real values over the last two dimensions, so the output must be these values.
+TEST(dft_gpu_test, irdft_dynamic_shapes_of_rank_3) {
+    constexpr size_t rows = 3;
+    constexpr size_t columns = 8;
+    constexpr size_t half = columns / 2 + 1;
+    constexpr double pi = 3.14159265358979323846;
+    std::vector<float> expected(rows * columns);
+    for (size_t i = 0; i < expected.size(); ++i) {
+        expected[i] = static_cast<float>((i * 7) % 11) - 5.f;
+    }
+
+    auto& engine = get_test_engine();
+    for (const bool both_axes : {false, true}) {
+        std::vector<float> spectrum;
+        for (size_t k = 0; k < rows; ++k) {
+            for (size_t l = 0; l < half; ++l) {
+                std::complex<double> sum = 0;
+                for (size_t m = 0; m < rows; ++m) {
+                    for (size_t n = 0; n < columns; ++n) {
+                        if (both_axes || m == k) {
+                            const double turns = static_cast<double>(n * l) / columns + (both_axes ? static_cast<double>(m * k) / rows : 0.0);
+                            sum += static_cast<double>(expected[m * columns + n]) * std::polar(1.0, -2 * pi * turns);
+                        }
+                    }
+                }
+                spectrum.push_back(static_cast<float>(sum.real()));
+                spectrum.push_back(static_cast<float>(sum.imag()));
+            }
+        }
+
+        for (const bool negative_axes : {false, true}) {
+            SCOPED_TRACE(testing::Message() << "both axes " << both_axes << ", negative axes " << negative_axes);
+            std::vector<int64_t> axes_values = both_axes ? std::vector<int64_t>{0, 1} : std::vector<int64_t>{1};
+            if (negative_axes) {
+                for (auto& axis : axes_values) {
+                    axis -= 2;
+                }
+            }
+            auto input = engine.allocate_memory(layout{ov::PartialShape{rows, half, 2}, data_types::f32, format::bfyx});
+            set_values(input, spectrum);
+            auto axes = engine.allocate_memory(layout{ov::PartialShape{static_cast<int64_t>(axes_values.size())}, data_types::i64, format::bfyx});
+            set_values(axes, axes_values);
+
+            topology topology;
+            topology.add(input_layout("input", layout{ov::PartialShape::dynamic(3), data_types::f32, format::bfyx}));
+            topology.add(input_layout("axes", axes->get_layout()));
+            topology.add(dft("dft", input_info("input"), input_info("axes"), {}, dft_direction::inverse, dft_mode::real));
+            ExecutionConfig config = get_test_default_config(engine);
+            config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+            network network(engine, topology, config);
+            network.set_input_data("input", input);
+            network.set_input_data("axes", axes);
+            const auto output = network.execute().at("dft").get_memory();
+
+            ASSERT_EQ(output->get_layout().get_shape(), (ov::Shape{rows, columns}));
+            cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output, get_test_stream());
+            for (size_t i = 0; i < expected.size(); ++i) {
+                ASSERT_NEAR(output_ptr[i], expected[i], 1e-4f) << "i = " << i;
+            }
+        }
+    }
+}
