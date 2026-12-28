@@ -68,8 +68,9 @@ struct read_value_impl : public typed_primitive_impl<read_value> {
                 variable.get_memory()->fill(stream);
             }
             if (!instance.get_user_insts().empty()) {
-                auto* user_inst = instance.get_user_insts().front();
-                if (!user_inst->get_node().is_type<assign>() && !user_inst->get_node().is_type<kv_cache>() &&
+                const auto& user = instance.get_user_insts().front()->get_node();
+                const bool is_assign_of_variable = user.is_type<assign>() && user.as<assign>().get_primitive()->variable_id == variable_id;
+                if (!is_assign_of_variable && !user.is_type<kv_cache>() &&
                     instance.get_network().contains_state(variable_id)) {
                     variable.set();
                 }

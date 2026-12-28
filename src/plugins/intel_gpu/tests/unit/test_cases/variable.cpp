@@ -6,9 +6,19 @@
 #include "intel_gpu/plugin/remote_context.hpp"
 #include "intel_gpu/plugin/variable_state.hpp"
 #include "intel_gpu/runtime/memory.hpp"
+#include "openvino/core/model.hpp"
+#include "openvino/op/assign.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/multiply.hpp"
+#include "openvino/op/negative.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/read_value.hpp"
+#include "openvino/op/result.hpp"
+#include "openvino/runtime/core.hpp"
 #include "random_generator.hpp"
 #include "test_utils.h"
 
+#include <algorithm>
 #include <intel_gpu/primitives/activation.hpp>
 #include <intel_gpu/primitives/assign.hpp>
 #include <intel_gpu/primitives/concatenation.hpp>
@@ -788,3 +798,78 @@ TEST_P(variable_exchanged_states_test, states_alternate) {
 INSTANTIATE_TEST_SUITE_P(smoke, variable_exchanged_states_test, ::testing::Bool(), [](const ::testing::TestParamInfo<bool>& info) {
     return std::string(info.param ? "dynamic" : "static");
 });
+
+// The second variable keeps the value that the first one had before the inference: its Assign reads the ReadValue of the first one.
+TEST(variable_gpu_plugin, assign_from_read_value_of_another_variable) {
+    for (const bool is_static : {true, false}) {
+        SCOPED_TRACE(is_static ? "static shapes" : "dynamic shapes");
+        const ov::Shape shape{1, 3, 4};
+        const auto model_shape = is_static ? ov::PartialShape(shape) : ov::PartialShape{1, -1, 4};
+        const auto make_variable = [&](const std::string& id) {
+            return std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{model_shape, ov::element::f32, id});
+        };
+        const auto first = make_variable("first");
+        const auto second = make_variable("second");
+        const auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, model_shape);
+        const auto zeros = ov::op::v0::Constant::create(ov::element::f32, shape, {0.f});
+        const auto read_first = std::make_shared<ov::op::v6::ReadValue>(zeros, first);
+        const auto read_second = std::make_shared<ov::op::v6::ReadValue>(zeros, second);
+        const auto assign_first = std::make_shared<ov::op::v6::Assign>(std::make_shared<ov::op::v0::Negative>(input), first);
+        const auto assign_second = std::make_shared<ov::op::v6::Assign>(read_first, second);
+        const auto doubled = std::make_shared<ov::op::v1::Multiply>(read_second, ov::op::v0::Constant::create(ov::element::f32, {}, {2.f}));
+        const auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(doubled)},
+                                                       ov::SinkVector{assign_first, assign_second},
+                                                       ov::ParameterVector{input});
+
+        ov::Core core;
+        auto request = core.compile_model(model, get_engine_gpu_device_name(), ov::hint::inference_precision(ov::element::f32)).create_infer_request();
+        const std::vector<float> expected{0.f, 0.f, -2.f, -4.f, -6.f};
+        for (size_t i = 0; i < expected.size(); ++i) {
+            ov::Tensor tensor(ov::element::f32, shape);
+            std::fill_n(tensor.data<float>(), tensor.get_size(), static_cast<float>(i + 1));
+            request.set_input_tensor(tensor);
+            request.infer();
+            const auto output = request.get_output_tensor();
+            for (size_t j = 0; j < output.get_size(); ++j) {
+                ASSERT_EQ(output.data<const float>()[j], expected[i]) << "inference " << i << ", element " << j;
+            }
+        }
+    }
+}
+
+// The first variable is initialized from an input and never changes. The only operation that reads it is the Assign of the second one.
+TEST(variable_gpu_plugin, initial_value_is_kept_when_another_variable_stores_it) {
+    for (const bool is_static : {true, false}) {
+        SCOPED_TRACE(is_static ? "static shapes" : "dynamic shapes");
+        const ov::Shape shape{1, 3, 4};
+        const auto model_shape = is_static ? ov::PartialShape(shape) : ov::PartialShape{1, -1, 4};
+        const auto make_variable = [&](const std::string& id) {
+            return std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{model_shape, ov::element::f32, id});
+        };
+        const auto first = make_variable("first");
+        const auto second = make_variable("second");
+        const auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, model_shape);
+        const auto read_first = std::make_shared<ov::op::v6::ReadValue>(input, first);
+        const auto read_second = std::make_shared<ov::op::v6::ReadValue>(ov::op::v0::Constant::create(ov::element::f32, shape, {0.f}), second);
+        const auto assign_first = std::make_shared<ov::op::v6::Assign>(read_first, first);
+        const auto assign_second = std::make_shared<ov::op::v6::Assign>(read_first, second);
+        const auto doubled = std::make_shared<ov::op::v1::Multiply>(read_second, ov::op::v0::Constant::create(ov::element::f32, {}, {2.f}));
+        const auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(doubled)},
+                                                       ov::SinkVector{assign_first, assign_second},
+                                                       ov::ParameterVector{input});
+
+        ov::Core core;
+        auto request = core.compile_model(model, get_engine_gpu_device_name(), ov::hint::inference_precision(ov::element::f32)).create_infer_request();
+        const std::vector<float> expected{0.f, 2.f, 2.f};
+        for (size_t i = 0; i < expected.size(); ++i) {
+            ov::Tensor tensor(ov::element::f32, shape);
+            std::fill_n(tensor.data<float>(), tensor.get_size(), static_cast<float>(i + 1));
+            request.set_input_tensor(tensor);
+            request.infer();
+            const auto output = request.get_output_tensor();
+            for (size_t j = 0; j < output.get_size(); ++j) {
+                ASSERT_EQ(output.data<const float>()[j], expected[i]) << "inference " << i << ", element " << j;
+            }
+        }
+    }
+}

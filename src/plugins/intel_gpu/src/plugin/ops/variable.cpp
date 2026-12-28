@@ -47,10 +47,13 @@ void CreateVariableAccessPrimitive(ProgramBuilder &p, const std::shared_ptr<ov::
     p.add_primitive(*op, prim);
 }
 
-bool IsReadValueOp(std::shared_ptr<ov::Node> op) {
-    return ov::is_type<ov::op::v3::ReadValue>(op) ||
-           ov::is_type<ov::op::v6::ReadValue>(op) ||
-           ov::is_type<ov::intel_gpu::op::ReadValue>(op);
+// An Assign that stores the value just read from the same variable does not change this value
+bool IsReadOfVariable(const std::shared_ptr<ov::Node>& op, const std::string& variable_id) {
+    if (!ov::is_type_any_of<ov::op::v3::ReadValue, ov::op::v6::ReadValue, ov::intel_gpu::op::ReadValue>(op)) {
+        return false;
+    }
+    const auto read_value = std::dynamic_pointer_cast<ov::op::util::VariableExtension>(op);
+    return read_value && read_value->get_variable_id() == variable_id;
 }
 
 void CreateReadValueOp(ProgramBuilder& p, const std::shared_ptr<ov::op::v3::ReadValue>& op) {
@@ -65,7 +68,7 @@ void CreateReadValueOp(ProgramBuilder& p, const std::shared_ptr<ov::intel_gpu::o
 
 void CreateAssignOp(ProgramBuilder& p, const std::shared_ptr<ov::op::v3::Assign>& op) {
     validate_inputs_count(op, {1});
-    if (IsReadValueOp(op->get_input_node_shared_ptr(0))) {
+    if (IsReadOfVariable(op->get_input_node_shared_ptr(0), op->get_variable_id())) {
         return;
     }
     CreateVariableAccessPrimitive<cldnn::assign>(p, op, op->get_variable_id());
@@ -78,7 +81,7 @@ void CreateReadValueOp(ProgramBuilder& p, const std::shared_ptr<ov::op::v6::Read
 
 void CreateAssignOp(ProgramBuilder& p, const std::shared_ptr<ov::op::v6::Assign>& op) {
     validate_inputs_count(op, {1});
-    if (IsReadValueOp(op->get_input_node_shared_ptr(0))) {
+    if (IsReadOfVariable(op->get_input_node_shared_ptr(0), op->get_variable_id())) {
         return;
     }
     CreateVariableAccessPrimitive<cldnn::assign>(p, op, op->get_variable_id());
