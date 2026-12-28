@@ -8,6 +8,7 @@
 #include "random_generator.hpp"
 
 #include <intel_gpu/primitives/input_layout.hpp>
+#include <intel_gpu/primitives/permute.hpp>
 #include <intel_gpu/primitives/resample.hpp>
 #include <intel_gpu/primitives/reorder.hpp>
 #include <intel_gpu/primitives/data.hpp>
@@ -3825,6 +3826,35 @@ TEST(resample_gpu_dynamic, shape_agnostic_linear_pytorch_half_pixel_1d_bfyx_f32_
     tests::random_generator rg(GET_SUITE_NAME);
     test_resample_dynamic_vs_static({InterpMode::LINEAR, CalcMode::SCALES, CoordMode::PYTORCH_HALF_PIXEL, NearestMode::FLOOR, {}, {5.f}, {2},
                                      data_types::f32, format::bfyx, {1, 16, -1}, shapes_1d, true, impl_types::any, true}, rg);
+}
+
+// The padded 6x6 input is resized to 4x4, the size of the input without pads. Rows and columns 0, 2, 3 and 5 of the padded input are read.
+TEST(resample_gpu, padded_input_resized_to_unpadded_size) {
+    auto& engine = get_test_engine();
+    auto input = engine.allocate_memory(layout{ov::PartialShape{1, 1, 4, 4}, data_types::f32, format::bfyx});
+    set_values<float>(input, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16});
+
+    topology topology;
+    topology.add(input_layout("input", input->get_layout()));
+    topology.add(resample("interp", input_info("input"), {4, 4}, {}, {2, 3}, {0, 0, 1, 1}, {0, 0, 1, 1}, 0, -0.75f, InterpMode::NEAREST,
+                          CalcMode::SIZES, CoordMode::HALF_PIXEL, NearestMode::ROUND_PREFER_FLOOR));
+    // An output is never skipped, so the resample needs a user
+    topology.add(permute("transpose", input_info("interp"), {0, 1, 3, 2}));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network network(engine, topology, config);
+    network.set_input_data("input", input);
+    auto output = network.execute().at("transpose").get_memory();
+
+    ASSERT_FALSE(network.get_primitive("interp")->can_be_optimized());
+    const std::vector<float> expected = {0, 0, 0, 0, 0, 6, 10, 0, 0, 7, 11, 0, 0, 0, 0, 0};
+    cldnn::mem_lock<float, mem_lock_type::read> out_ptr(output, get_test_stream());
+    ASSERT_EQ(out_ptr.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        ASSERT_EQ(out_ptr[i], expected[i]) << "i = " << i;
+    }
 }
 
 // Cases the shape-agnostic kernel cannot serve must keep the per-shape static impl (and stay correct).

@@ -329,11 +329,12 @@ void mark_runtime_skippable_nodes::run(program& p) {
             // try to skip resample when inpu/ouput are same
             auto impl_params = node.get_kernel_impl_params();
             auto prim = impl_params->typed_desc<resample>();
+            // With pads, an output of the same size as the input is still resized from the padded input
             bool can_be_optimized = all_zeroes(prim->pads_begin) && all_zeroes(prim->pads_end);
             // for dynamic case, postpone the judgement to runtime
             // for static case, judge if input/output are same here.
             if (!node.is_dynamic()) {
-                can_be_optimized = node.get_input_layout(0) == node.get_output_layout(false);
+                can_be_optimized &= node.get_input_layout(0) == node.get_output_layout(false);
             }
             if (!node.has_fused_primitives() && can_be_optimized) {
                 node.can_be_optimized(true);
