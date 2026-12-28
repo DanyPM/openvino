@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
 
 using namespace cldnn;
 using namespace ::tests;
@@ -3708,6 +3709,83 @@ using NearestMode = resample::InterpolateOp::NearestMode;
 const std::vector<ov::Shape> shapes_1d = {{1, 16, 7}, {1, 16, 12}, {1, 16, 5}, {1, 16, 7}};
 const std::vector<ov::Shape> shapes_2d = {{1, 24, 4, 6}, {1, 24, 7, 3}, {1, 24, 5, 5}};
 }  // namespace
+
+struct resample_nearest_index_params {
+    size_t in_size;
+    size_t out_size;
+    float scale;  // 0 in the SIZES mode
+    CoordMode coord_mode;
+    NearestMode nearest_mode;
+};
+
+struct resample_nearest_index_test : public ::testing::TestWithParam<resample_nearest_index_params> {};
+
+// Each input element holds its own index, so the output shows which element each output index reads.
+TEST_P(resample_nearest_index_test, matches_formula) {
+    const auto& p = GetParam();
+    auto& engine = get_test_engine();
+    const auto in_size = static_cast<int64_t>(p.in_size);
+    const auto out_size = static_cast<int64_t>(p.out_size);
+    const bool sizes_mode = p.scale == 0.f;
+
+    auto input = engine.allocate_memory(layout{ov::PartialShape{1, 1, in_size, in_size}, data_types::f32, format::bfyx});
+    std::vector<float> in_data(p.in_size * p.in_size);
+    std::iota(in_data.begin(), in_data.end(), 0.f);
+    set_values(input, in_data);
+
+    topology topology;
+    topology.add(input_layout("input", input->get_layout()));
+    topology.add(resample("interp",
+                          input_info("input"),
+                          sizes_mode ? std::vector<int64_t>{out_size, out_size} : std::vector<int64_t>{},
+                          sizes_mode ? std::vector<float>{} : std::vector<float>{p.scale, p.scale},
+                          {2, 3},
+                          {},
+                          {},
+                          0,
+                          -0.75f,
+                          InterpMode::NEAREST,
+                          sizes_mode ? CalcMode::SIZES : CalcMode::SCALES,
+                          p.coord_mode,
+                          p.nearest_mode));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network network(engine, topology, config);
+    network.set_input_data("input", input);
+    const auto output = network.execute().at("interp");
+    ASSERT_EQ(output.get_layout().get_partial_shape(), ov::PartialShape({1, 1, out_size, out_size}));
+
+    const double scale = sizes_mode ? static_cast<double>(p.out_size) / static_cast<double>(p.in_size) : static_cast<double>(p.scale);
+    std::vector<size_t> expected(p.out_size);
+    for (size_t i = 0; i < p.out_size; ++i) {
+        const double center = (static_cast<double>(i) + 0.5) / scale;
+        // The coordinate of HALF_PIXEL is center - 0.5, and ROUND_PREFER_FLOOR rounds x to ceil(x - 0.5)
+        const double index = p.coord_mode == CoordMode::HALF_PIXEL ? std::ceil(center - 1.0) : std::floor(center);
+        expected[i] = static_cast<size_t>(std::clamp(index, 0.0, static_cast<double>(p.in_size - 1)));
+    }
+
+    cldnn::mem_lock<float, mem_lock_type::read> out_ptr(output.get_memory(), get_test_stream());
+    for (size_t y = 0; y < p.out_size; ++y) {
+        for (size_t x = 0; x < p.out_size; ++x) {
+            ASSERT_EQ(out_ptr[y * p.out_size + x], in_data[expected[y] * p.in_size + expected[x]]) << "y = " << y << ", x = " << x;
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         resample_nearest_index_test,
+                         ::testing::ValuesIn(std::vector<resample_nearest_index_params>{
+                             {16, 8, 0.5f, CoordMode::HALF_PIXEL, NearestMode::ROUND_PREFER_FLOOR},
+                             {16, 8, 0.56f, CoordMode::HALF_PIXEL, NearestMode::ROUND_PREFER_FLOOR},
+                             {10, 20, 2.f, CoordMode::HALF_PIXEL, NearestMode::ROUND_PREFER_FLOOR},
+                             {10, 20, 2.09f, CoordMode::HALF_PIXEL, NearestMode::ROUND_PREFER_FLOOR},
+                             {16, 8, 0.f, CoordMode::HALF_PIXEL, NearestMode::ROUND_PREFER_FLOOR},
+                             {9, 3, 0.f, CoordMode::HALF_PIXEL, NearestMode::ROUND_PREFER_FLOOR},
+                             {16, 4, 0.f, CoordMode::HALF_PIXEL, NearestMode::ROUND_PREFER_FLOOR},
+                             {10, 20, 2.f, CoordMode::TF_HALF_PIXEL_FOR_NN, NearestMode::FLOOR},
+                             {10, 20, 2.09f, CoordMode::TF_HALF_PIXEL_FOR_NN, NearestMode::FLOOR},
+                         }));
 
 TEST(resample_gpu_dynamic, shape_agnostic_nearest_1d_bfyx_f32) {
     tests::random_generator rg(GET_SUITE_NAME);

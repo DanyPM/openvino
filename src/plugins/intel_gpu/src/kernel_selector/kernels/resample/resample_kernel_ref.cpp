@@ -98,6 +98,43 @@ static bool use_packing(const resample_params& params) {
     return packed_work_items >= minimum_work_items;
 }
 
+// Whether the scales are exactly the output to input size ratios. In the SCALES mode the output size is rounded down, so e.g. the
+// scales 0.5 and 0.56 both resize 16 elements to 8.
+static bool scales_match_sizes(const resample_params& params) {
+    if (params.shapeCalculationMode != ShapeCalculationMode::SCALES) {
+        return true;
+    }
+
+    const auto matches = [&](InterpolateAxis axis, float scale) {
+        const auto& input = params.inputs[0];
+        const auto& output = params.outputs[0];
+        switch (axis) {
+        case InterpolateAxis::X:
+            return static_cast<float>(input.X().v) * scale == static_cast<float>(output.X().v);
+        case InterpolateAxis::Y:
+            return static_cast<float>(input.Y().v) * scale == static_cast<float>(output.Y().v);
+        case InterpolateAxis::Z:
+            return static_cast<float>(input.Z().v) * scale == static_cast<float>(output.Z().v);
+        default:
+            return scale == 1.F;
+        }
+    };
+
+    for (size_t i = 0; i < params.axes.size(); ++i) {
+        if (!matches(params.axes[i], params.scales[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether floor(i / scale), without rounding errors, is the HALF_PIXEL coordinate rounded with ROUND_PREFER_FLOOR for every output
+// index i. When N input elements give one output element, the coordinate is N * i + (N - 1) / 2, so this holds for N = 2 but not for
+// larger N.
+static bool is_half_pixel_floor_ratio(size_t output, size_t input) {
+    return is_integral_upsampling_ratio(output, input) || input == 2 * output;
+}
+
 static bool is_fast_nearest_case(const resample_params& params) {
     const auto& input = params.inputs[0];
     const auto& output = params.outputs[0];
@@ -118,15 +155,17 @@ static bool is_fast_nearest_case(const resample_params& params) {
     const auto tf_half_pixel_for_nn_floor_upsampling =
         params.coordTransMode == CoordinateTransformationMode::TF_HALF_PIXEL_FOR_NN &&
         params.nearestMode == NearestMode::FLOOR &&
+        scales_match_sizes(params) &&
         is_integral_upsampling_ratio(output.X().v, input.X().v) &&
         is_integral_upsampling_ratio(output.Y().v, input.Y().v) &&
         (input.Dimentions() != 5 || is_integral_upsampling_ratio(output.Z().v, input.Z().v));
     const auto half_pixel_round_prefer_floor =
         params.coordTransMode == CoordinateTransformationMode::HALF_PIXEL &&
         params.nearestMode == NearestMode::ROUND_PREFER_FLOOR &&
-        is_integral_ratio(output.X().v, input.X().v) &&
-        is_integral_ratio(output.Y().v, input.Y().v) &&
-        (input.Dimentions() != 5 || is_integral_ratio(output.Z().v, input.Z().v));
+        scales_match_sizes(params) &&
+        is_half_pixel_floor_ratio(output.X().v, input.X().v) &&
+        is_half_pixel_floor_ratio(output.Y().v, input.Y().v) &&
+        (input.Dimentions() != 5 || is_half_pixel_floor_ratio(output.Z().v, input.Z().v));
 
     return asymmetric_floor || asymmetric_simple_upsampling || tf_half_pixel_for_nn_floor_upsampling ||
            half_pixel_round_prefer_floor;
