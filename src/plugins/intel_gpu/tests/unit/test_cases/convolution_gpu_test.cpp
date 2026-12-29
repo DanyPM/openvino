@@ -10030,6 +10030,40 @@ INSTANTIATE_TEST_SUITE_P(
     to_string_convolution_all_params
 );
 
+class convolution_random_mmad_bfyx_to_b_fs_yx_fsv32_test : public testing::TestWithParam<convolution_random_test_all_params> {};
+
+// The format of the test parameters is the output format of the convolution, the input is always bfyx.
+TEST_P(convolution_random_mmad_bfyx_to_b_fs_yx_fsv32_test, u8s8f32) {
+    convolution_random_test_u8s8f32 test;
+    auto p = GetParam();
+    ov::intel_gpu::ImplementationDesc conv_impl = { p.input_format, "convolution_gpu_mmad_bfyx_to_b_fs_yx_fsv32", impl_types::ocl };
+    p.input_format = format::bfyx;
+    test.set_forced_impl(ov::intel_gpu::ImplForcingMap{ { "conv", conv_impl } });
+    ASSERT_NO_FATAL_FAILURE(test.run_random(p));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    basic,
+    convolution_random_mmad_bfyx_to_b_fs_yx_fsv32_test,
+    testing::ValuesIn(
+        params_generator()
+        // 64 sub-groups per work-group: the SLM line has more than 16 entries after the last full chunk
+        .add(convolution_random_test_all_params{
+            1, 3, 32, { 512, 4 }, { 1, 1 }, { 2, 2 }, { 0, 0 }, { 1, 1 }, true, 1, format::b_fs_yx_fsv32, false, false, false, false, false })
+        .add(convolution_random_test_all_params{
+            1, 3, 32, { 276, 4 }, { 3, 1 }, { 1, 1 }, { 0, 0 }, { 10, 1 }, true, 1, format::b_fs_yx_fsv16, false, false, false, false, false })
+        // The zero point fills the SLM lines above and below the input
+        .add(convolution_random_test_all_params{
+            1, 3, 32, { 512, 4 }, { 1, 3 }, { 2, 1 }, { 0, 1 }, { 1, 1 }, true, 1, format::b_fs_yx_fsv32, false, true, false, false, false })
+        // Input width 1 selects blocks of 2 output rows, the output height is odd
+        .add(convolution_random_test_all_params{
+            2, 3, 64, { 1, 65 }, { 1, 3 }, { 1, 1 }, { 0, 1 }, { 1, 1 }, true, 1, format::b_fs_yx_fsv32, false, false, false, false, false })
+        .add(convolution_random_test_all_params{
+            2, 3, 16, { 1, 65 }, { 1, 3 }, { 1, 1 }, { 0, 1 }, { 1, 1 }, true, 1, format::b_fs_yx_fsv16, false, false, false, false, false })
+    ),
+    to_string_convolution_all_params
+);
+
 class convolution_random_all_test : public testing::TestWithParam<convolution_random_test_all_params> {};
 
 TEST_P(convolution_random_all_test, u8s8f32) {

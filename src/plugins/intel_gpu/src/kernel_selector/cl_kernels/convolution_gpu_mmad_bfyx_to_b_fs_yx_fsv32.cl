@@ -156,7 +156,9 @@ KERNEL(convolution_mmad_bfyx_to_b_fs_yx_fsv32)(
 #if SLM_TAIL > 0
                 if (sg == LWS1 - 1) {
                     __local PACKED_IN_TYPE* slm_block_tail = slm + kh*SLM_LINE_SIZE + kd*SLM_LINE_SIZE*INPUT_Y_HEIGHT + LWS1*SLM_CHUNK_SIZE;
-                    slm_block_tail[lid] = AS_PACKED_IN_TYPE(zp);
+                    for (int c = 0; c < SLM_TAIL; c += SUB_GROUP_SIZE) {
+                        slm_block_tail[c + lid] = AS_PACKED_IN_TYPE(zp);
+                    }
                 }
 #endif // SLM_TAIL > 0
 #endif // ASYMMETRIC_DATA_QUANTIZATION
@@ -202,32 +204,34 @@ KERNEL(convolution_mmad_bfyx_to_b_fs_yx_fsv32)(
 #if SLM_TAIL > 0
                 if (sg == LWS1 - 1) {
                     __local PACKED_IN_TYPE* slm_block_tail = slm + kh*SLM_LINE_SIZE + kd*SLM_LINE_SIZE*INPUT_Y_HEIGHT + LWS1*SLM_CHUNK_SIZE;
-                    const int x_chunk = x_wg_start + LWS1*SLM_CHUNK_SIZE;
-                    bool x_cross_fm = x_chunk + lid >= INPUT0_SIZE_X;
-                    if (!x_cross_fm) {
-                    #if INPUT0_LAYOUT_BFYX || INPUT0_LAYOUT_BFZYX
-                        MAKE_VECTOR_TYPE(INPUT0_TYPE, ISV) src = 0;
-                        __attribute__((opencl_unroll_hint(INPUT0_FEATURE_NUM)))
-                        for (int i = 0; i < INPUT0_FEATURE_NUM; i++) {
-                            src[i] = input[input_offset + i * INPUT0_FEATURE_PITCH
-                                                        + kd * DILATION_SIZE_Z * INPUT0_Z_PITCH
-                                                        + kh * DILATION_SIZE_Y * INPUT0_Y_PITCH
-                                                        + (x_chunk + lid)* INPUT0_X_PITCH];
-                        }
-                        slm_block_tail[lid] = AS_PACKED_IN_TYPE(src);
-                    #elif INPUT0_LAYOUT_B_FS_YX_FSV4
-                        const __global uint* ptr = (const __global uint*)(input + input_offset
-                                                   + (kh * DILATION_SIZE_Y + INPUT0_PAD_BEFORE_SIZE_Y) * input_y_pitch
-                                                   + (x_chunk + lid + INPUT0_PAD_BEFORE_SIZE_X) * input_x_pitch);
-                        PACKED_IN_TYPE src = AS_PACKED_IN_TYPE(ptr[0]);
-                        slm_block_tail[lid] = src;
-                    #endif
-                    } else {
+                    for (int c = 0; c < SLM_TAIL; c += SUB_GROUP_SIZE) {
+                        const int x_chunk = x_wg_start + LWS1*SLM_CHUNK_SIZE + c;
+                        bool x_cross_fm = x_chunk + lid >= INPUT0_SIZE_X;
+                        if (!x_cross_fm) {
+                        #if INPUT0_LAYOUT_BFYX || INPUT0_LAYOUT_BFZYX
+                            MAKE_VECTOR_TYPE(INPUT0_TYPE, ISV) src = 0;
+                            __attribute__((opencl_unroll_hint(INPUT0_FEATURE_NUM)))
+                            for (int i = 0; i < INPUT0_FEATURE_NUM; i++) {
+                                src[i] = input[input_offset + i * INPUT0_FEATURE_PITCH
+                                                            + kd * DILATION_SIZE_Z * INPUT0_Z_PITCH
+                                                            + kh * DILATION_SIZE_Y * INPUT0_Y_PITCH
+                                                            + (x_chunk + lid)* INPUT0_X_PITCH];
+                            }
+                            slm_block_tail[c + lid] = AS_PACKED_IN_TYPE(src);
+                        #elif INPUT0_LAYOUT_B_FS_YX_FSV4
+                            const __global uint* ptr = (const __global uint*)(input + input_offset
+                                                       + (kh * DILATION_SIZE_Y + INPUT0_PAD_BEFORE_SIZE_Y) * input_y_pitch
+                                                       + (x_chunk + lid + INPUT0_PAD_BEFORE_SIZE_X) * input_x_pitch);
+                            PACKED_IN_TYPE src = AS_PACKED_IN_TYPE(ptr[0]);
+                            slm_block_tail[c + lid] = src;
+                        #endif
+                        } else {
 #if ASYMMETRIC_DATA_QUANTIZATION
-                    slm_block_tail[lid] = AS_PACKED_IN_TYPE(zp);
+                            slm_block_tail[c + lid] = AS_PACKED_IN_TYPE(zp);
 #else  // ASYMMETRIC_DATA_QUANTIZATION
-                    slm_block_tail[lid] = 0;
+                            slm_block_tail[c + lid] = 0;
 #endif  // ASYMMETRIC_DATA_QUANTIZATION
+                        }
                     }
                 }
 #endif
@@ -360,7 +364,7 @@ KERNEL(convolution_mmad_bfyx_to_b_fs_yx_fsv32)(
     for (int i = 0; i < OUTPUT_X_BLOCK_SIZE; i++) {
         for (int ofm = 0; ofm < 2; ofm++) {
             const uint dst_index = OUTPUT_GET_INDEX(b, fg*OSV + SUB_GROUP_SIZE*ofm + lid, y + j, x+i);
-            if (x + i < OUTPUT_SIZE_X) {
+            if (x + i < OUTPUT_SIZE_X && y + j < OUTPUT_SIZE_Y) {
                 output[dst_index] = dst[j * 2 + ofm][i];
             }
         }
@@ -384,7 +388,7 @@ KERNEL(convolution_mmad_bfyx_to_b_fs_yx_fsv32)(
 #elif OUTPUT_DIMS == 5
         const uint dst_index = OUTPUT_GET_INDEX(b, fg*OSV + lid, z, y + j, x+i);
 #endif
-        if (x + i < OUTPUT_SIZE_X && fg*OSV + lid < OUTPUT_FEATURE_NUM) {
+        if (x + i < OUTPUT_SIZE_X && y + j < OUTPUT_SIZE_Y && fg*OSV + lid < OUTPUT_FEATURE_NUM) {
             output[dst_index] = dst[j * 2 + 0][i];
         }
 #endif // OUTPUT_FEATURE_NUM > 16
@@ -488,7 +492,7 @@ KERNEL(convolution_mmad_bfyx_to_b_fs_yx_fsv32)(
             for (int i = 0; i < OUTPUT_X_BLOCK_SIZE; i++) {
                 const bool full_it_x = OUTPUT_SIZE_X % OUTPUT_X_BLOCK_SIZE == 0 || x + i < OUTPUT_SIZE_X;
                 const bool full_it_y = OUTPUT_SIZE_Y % OUTPUT_Y_BLOCK_SIZE == 0 || y + j < OUTPUT_SIZE_Y;
-                const bool full_sgl_f = OUTPUT_FEATURE_NUM % OSV == 0 || 16*ofm + lid < OUTPUT_FEATURE_NUM % OSV;
+                const bool full_sgl_f = OUTPUT_FEATURE_NUM % OSV == 0 || fg*OSV + 16*ofm + lid < OUTPUT_FEATURE_NUM;
                 if (full_it_x && full_sgl_f && full_it_y) {
 #if OUTPUT_DIMS == 4
                     const uint dst_index = OUTPUT_GET_INDEX(b, fg*OSV + 16*ofm + lid, y + j, x+i);
