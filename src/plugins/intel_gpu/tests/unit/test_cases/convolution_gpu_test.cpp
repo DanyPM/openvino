@@ -5980,6 +5980,120 @@ TEST_P(convolution_gpu_fs_byx_fsv32, fs_byx_fsv32)
                 }
 }
 
+struct fs_byx_fsv32_partial_block_params {
+    std::string kernel_name;
+    int batch;
+    int features;
+    int input_y;
+    int input_x;
+    int filter_xy;
+    int stride;
+    bool depthwise;
+};
+
+struct convolution_gpu_fs_byx_fsv32_partial_block : public ::testing::TestWithParam<fs_byx_fsv32_partial_block_params> {
+    static std::string PrintToStringParamName(const testing::TestParamInfo<fs_byx_fsv32_partial_block_params>& info) {
+        const auto& p = info.param;
+        return p.kernel_name + "_b" + std::to_string(p.batch) + "_f" + std::to_string(p.features) + "_y" + std::to_string(p.input_y) + "_x" + std::to_string(p.input_x);
+    }
+};
+
+// The output size is not a multiple of the block size the kernel selects, so the last block is partial.
+// The input fills whole 4 KiB pages, so a read past the last input element leaves them. Such a read does not change the
+// output: it is only detected on devices that report page faults, when the next page is not mapped.
+INSTANTIATE_TEST_SUITE_P(convolution_gpu_test,
+                         convolution_gpu_fs_byx_fsv32_partial_block,
+                         ::testing::Values(
+                             fs_byx_fsv32_partial_block_params{"convolution_gpu_fs_byx_fsv32", 16, 24, 4, 5, 3, 1, false},
+                             fs_byx_fsv32_partial_block_params{"convolution_gpu_fs_byx_fsv32_depthwise", 16, 24, 4, 5, 3, 1, true},
+                             fs_byx_fsv32_partial_block_params{"convolution_gpu_fs_byx_fsv32_1x1", 128, 32, 7, 7, 1, 1, false},
+                             fs_byx_fsv32_partial_block_params{"convolution_gpu_fs_byx_fsv32_1x1", 1, 24, 64, 32, 1, 3, false}),
+                         convolution_gpu_fs_byx_fsv32_partial_block::PrintToStringParamName);
+
+TEST_P(convolution_gpu_fs_byx_fsv32_partial_block, basic) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_fp16) {
+        GTEST_SKIP() << "The test is skipped (cl_khr_fp16 is not supported).";
+    }
+
+    const auto& p = GetParam();
+    const int features = p.features;
+    const int fsv = 32;
+    const int output_y = (p.input_y - p.filter_xy) / p.stride + 1;
+    const int output_x = (p.input_x - p.filter_xy) / p.stride + 1;
+
+    // In fs_b_yx_fsv32 with one feature slice, the features of a pixel are contiguous and padded to fsv.
+    const layout input_layout_fsv32{{p.batch, features, p.input_y, p.input_x}, data_types::f16, format::fs_b_yx_fsv32};
+    ASSERT_EQ(input_layout_fsv32.bytes_count() % 4096, 0u);
+    const auto input_index = [&](int b, int f, int y, int x) {
+        return ((b * p.input_y + y) * p.input_x + x) * fsv + f;
+    };
+    std::vector<ov::float16> input_data(input_layout_fsv32.bytes_count() / sizeof(ov::float16));
+    for (size_t i = 0; i < input_data.size(); ++i) {
+        input_data[i] = static_cast<float>(static_cast<int>(i % 13) - 6);
+    }
+    auto input_mem = engine.allocate_memory(input_layout_fsv32);
+    set_values(input_mem, input_data);
+
+    // Every output feature depends only on the input feature of the same index, for depthwise and regular weights.
+    const int ifm = p.depthwise ? 1 : features;
+    const int filter_size = p.filter_xy * p.filter_xy;
+    std::vector<ov::float16> weights_data(features * ifm * filter_size, 0.f);
+    for (int f = 0; f < features; ++f) {
+        for (int i = 0; i < filter_size; ++i) {
+            weights_data[(f * ifm + (p.depthwise ? 0 : f)) * filter_size + i] = static_cast<float>(i + 1);
+        }
+    }
+    const layout weights_layout = p.depthwise
+        ? layout{{features, 1, 1, p.filter_xy, p.filter_xy}, data_types::f16, format::goiyx}
+        : layout{{features, features, p.filter_xy, p.filter_xy}, data_types::f16, format::bfyx};
+    auto weights_mem = engine.allocate_memory(weights_layout);
+    set_values(weights_mem, weights_data);
+
+    std::vector<ov::float16> biases_data(features);
+    for (int f = 0; f < features; ++f) {
+        biases_data[f] = static_cast<float>(f + 1);
+    }
+    auto biases_mem = engine.allocate_memory({{1, features, 1, 1}, data_types::f16, format::bfyx});
+    set_values(biases_mem, biases_data);
+
+    const auto stride = static_cast<uint64_t>(p.stride);
+    topology topology(
+        input_layout("input", input_layout_fsv32),
+        data("weights", weights_mem),
+        data("biases", biases_mem),
+        convolution("conv", input_info("input"), "weights", "biases", p.depthwise ? features : 1,
+                    {stride, stride}, {1, 1}, {0, 0}, {0, 0}, p.depthwise));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    ov::intel_gpu::ImplementationDesc conv_impl = {format::fs_b_yx_fsv32, p.kernel_name, impl_types::ocl};
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"conv", conv_impl}}));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network network(engine, topology, config);
+    network.set_input_data("input", input_mem);
+
+    auto out_mem = network.execute().at("conv").get_memory();
+    ASSERT_EQ(out_mem->get_layout().format, format::fs_b_yx_fsv32);
+    cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+
+    for (int b = 0; b < p.batch; ++b) {
+        for (int y = 0; y < output_y; ++y) {
+            for (int x = 0; x < output_x; ++x) {
+                for (int f = 0; f < features; ++f) {
+                    float expected = static_cast<float>(f + 1);
+                    for (int i = 0; i < filter_size; ++i) {
+                        const int in_y = y * p.stride + i / p.filter_xy;
+                        const int in_x = x * p.stride + i % p.filter_xy;
+                        expected += static_cast<float>(i + 1) * static_cast<float>(input_data[input_index(b, f, in_y, in_x)]);
+                    }
+                    const float actual = out_ptr[((b * output_y + y) * output_x + x) * fsv + f];
+                    ASSERT_EQ(expected, actual) << "b=" << b << " f=" << f << " y=" << y << " x=" << x;
+                }
+            }
+        }
+    }
+}
+
 TEST(convolution_f16_fsv_gpu, convolution_f16_fsv_gpu_padding) {
     tests::random_generator rg(GET_SUITE_NAME);
     auto& engine = get_test_engine();

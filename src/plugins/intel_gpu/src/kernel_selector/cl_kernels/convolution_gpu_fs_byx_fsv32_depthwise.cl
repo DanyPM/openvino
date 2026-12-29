@@ -53,6 +53,11 @@ KERNEL(convolution_gpu_fs_byx_fsv32_depthwise)(
     uint fs = fs_b_id / INPUT0_BATCH_NUM;
     uint b = fs_b_id - fs * INPUT0_BATCH_NUM;
 
+    const bool full_x = OUTPUT_SIZE_X % OUTPUT_BLOCK_WIDTH == 0 || oc + OUTPUT_BLOCK_WIDTH <= OUTPUT_SIZE_X;
+    // Last input column, relative to the block start, that the outputs inside OUTPUT_SIZE_X depend on.
+    // The input is only guaranteed to be padded up to this column.
+    const uint last_in_x = (OUTPUT_SIZE_X - 1 - oc) * STRIDE_SIZE_X + (FILTER_SIZE_X - 1) * DILATION_SIZE_X;
+
     UNIT_TYPE in[INPUT_BLOCK_WIDTH * FSV_PER_THREAD];
     UNIT_TYPE w[FSV_PER_THREAD];
     UNIT_TYPE out[OUTPUT_BLOCK_WIDTH * FSV_PER_THREAD];
@@ -83,20 +88,33 @@ KERNEL(convolution_gpu_fs_byx_fsv32_depthwise)(
     {
         // ====================================================================
         // Load input:
-        uint in_x = 0;
-        unroll_for (; in_x + 2 <= INPUT_BLOCK_WIDTH; in_x += 2) // 16-bit ushort reading
+        if (full_x)
         {
-            UNIT_TYPE4 tmp_read = UNIT_BLOCK_READ4(input, tmp_input_offset + in_x * FSV);
-            in[in_x * FSV_PER_THREAD + 0] = tmp_read.s0;
-            in[in_x * FSV_PER_THREAD + 1] = tmp_read.s1;
-            in[in_x * FSV_PER_THREAD + 2] = tmp_read.s2;
-            in[in_x * FSV_PER_THREAD + 3] = tmp_read.s3;
+            uint in_x = 0;
+            unroll_for (; in_x + 2 <= INPUT_BLOCK_WIDTH; in_x += 2) // 16-bit ushort reading
+            {
+                UNIT_TYPE4 tmp_read = UNIT_BLOCK_READ4(input, tmp_input_offset + in_x * FSV);
+                in[in_x * FSV_PER_THREAD + 0] = tmp_read.s0;
+                in[in_x * FSV_PER_THREAD + 1] = tmp_read.s1;
+                in[in_x * FSV_PER_THREAD + 2] = tmp_read.s2;
+                in[in_x * FSV_PER_THREAD + 3] = tmp_read.s3;
+            }
+            unroll_for (; in_x < INPUT_BLOCK_WIDTH; ++in_x)
+            {
+                UNIT_TYPE2 tmp_read = UNIT_BLOCK_READ2(input, tmp_input_offset + in_x * FSV);
+                in[in_x * FSV_PER_THREAD + 0] = tmp_read.s0;
+                in[in_x * FSV_PER_THREAD + 1] = tmp_read.s1;
+            }
         }
-        unroll_for (; in_x < INPUT_BLOCK_WIDTH; ++in_x)
+        else
         {
-            UNIT_TYPE2 tmp_read = UNIT_BLOCK_READ2(input, tmp_input_offset + in_x * FSV);
-            in[in_x * FSV_PER_THREAD + 0] = tmp_read.s0;
-            in[in_x * FSV_PER_THREAD + 1] = tmp_read.s1;
+            // Columns past last_in_x only feed outputs that are not stored.
+            unroll_for (uint in_x = 0; in_x < INPUT_BLOCK_WIDTH; ++in_x)
+            {
+                UNIT_TYPE2 tmp_read = UNIT_BLOCK_READ2(input, tmp_input_offset + min(in_x, last_in_x) * FSV);
+                in[in_x * FSV_PER_THREAD + 0] = tmp_read.s0;
+                in[in_x * FSV_PER_THREAD + 1] = tmp_read.s1;
+            }
         }
         // ====================================================================
 
@@ -148,7 +166,20 @@ KERNEL(convolution_gpu_fs_byx_fsv32_depthwise)(
             }
 #else // BIAS_PER_OUTPUT
             const uint bias_index = fs * FSV;
-            UNIT_TYPE2 bias_read = UNIT_BLOCK_READ2(biases, bias_index);
+            UNIT_TYPE2 bias_read;
+            if (OUTPUT_FEATURE_NUM % FSV == 0 || bias_index + FSV <= OUTPUT_FEATURE_NUM)
+            {
+                bias_read = UNIT_BLOCK_READ2(biases, bias_index);
+            }
+            else
+            {
+                // The bias buffer holds OUTPUT_FEATURE_NUM values, so the last feature slice is read per lane.
+                unroll_for (uint out_f = 0; out_f < FSV_PER_THREAD; ++out_f)
+                {
+                    const uint bias_f = bias_index + out_f * SUB_GROUP_SIZE + sglid;
+                    bias_read[out_f] = bias_f < OUTPUT_FEATURE_NUM ? biases[bias_f] : UNIT_VAL_ZERO;
+                }
+            }
             out[out_x * FSV_PER_THREAD + 0] += bias_read.s0;
             out[out_x * FSV_PER_THREAD + 1] += bias_read.s1;
 #endif // BIAS_PER_OUTPUT
@@ -185,7 +216,6 @@ KERNEL(convolution_gpu_fs_byx_fsv32_depthwise)(
     output_offset += (pad_before_fs + fs) * out_pitch_fs;
 
     const bool full_f = OUTPUT_FEATURE_NUM % FSV == 0 || fs * FSV + FSV <= OUTPUT_FEATURE_NUM;
-    const bool full_x = OUTPUT_SIZE_X % OUTPUT_BLOCK_WIDTH == 0 || oc + OUTPUT_BLOCK_WIDTH <= OUTPUT_SIZE_X;
 
     if (full_f && full_x)
     {
