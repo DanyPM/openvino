@@ -1618,7 +1618,8 @@ TEST_P(conv_fp32_multi_eltwise_quantization, basic) {
 
     tolerance = 1.f;
     if (p.default_type == data_types::f16) {
-        tolerance *= 10.f; // Issue: 94154
+        // f16 kernels can quantize a value to the neighbouring level, and eltwise2 multiplies this level by the output of eltwise1
+        tolerance *= 20.f; // Issue: 94154
     }
     execute(p);
 }
