@@ -246,6 +246,11 @@ public:
         return !format::is_multi_blocked(input_layout.format);
     }
 
+    /// Whether the static batch padding of the input is a whole number of output batches, so that the output padding can express it.
+    bool can_propagate_outer_padding() const {
+        return get_outer_padding_elements() % get_output_batch_elements() == 0;
+    }
+
     bool is_in_place() const {
         if (this->is_output() || this->has_fused_primitives()) {
             return false;
@@ -284,26 +289,36 @@ public:
 
             this->set_output_padding(propagate_padding(input_layout, output_layout.get_partial_shape(), prim->mode, ta));
         } else {
-            // adjust output padding if Reshape has an outer padding exists in an input
-            auto input_pitches = input_layout.get_pitches();
-            auto input_pad = input_layout.data_padding;
-            size_t first_element_offset = input_pad._lower_size[0];
-            // feature and spatial size
-            first_element_offset *= input_pitches[0];
-
-            size_t inner_size = 1;
-            for (size_t i = 0 ; i < output_layout.get_spatial_rank() ; i++) {
-                inner_size *= output_layout.spatial(i);
+            // Adjust the output padding if the input has outer padding. Without a whole number of output batches
+            // the reshape is executed and its output is dense.
+            if (!can_propagate_outer_padding()) {
+                return;
             }
-            inner_size *= output_layout.feature();
 
-            auto new_batch_pad = first_element_offset / inner_size;
+            auto new_batch_pad = get_outer_padding_elements() / get_output_batch_elements();
             this->set_output_padding(cldnn::padding({static_cast<int32_t>(new_batch_pad), 0, 0, 0}, {0, 0, 0, 0}));
         }
 
     }
 
     std::vector<size_t> get_shape_infer_dependencies() const override { return {1}; }
+
+private:
+    // Number of elements before the data of an input padded only along the batch axis
+    size_t get_outer_padding_elements() const {
+        const auto& input_layout = get_input_port_layout();
+        return static_cast<size_t>(input_layout.data_padding._lower_size[0]) * input_layout.get_pitches()[0];
+    }
+
+    // Number of elements in one batch of the output, feature and spatial axes included
+    size_t get_output_batch_elements() const {
+        const auto& output_layout = this->get_output_layout();
+        size_t elements = output_layout.feature();
+        for (size_t i = 0; i < output_layout.get_spatial_rank(); i++) {
+            elements *= output_layout.spatial(i);
+        }
+        return elements;
+    }
 };
 
 using reshape_node = typed_program_node<reshape>;

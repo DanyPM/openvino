@@ -412,7 +412,8 @@ static bool can_reshape_be_optimized(const reshape_node& node) {
     }
 
     // Onednn supports padded input of outer axis
-    if (!node.is_dynamic() && node.has_outer_padding_offset() && node.get_users().front()->get_preferred_impl_type() == impl_types::onednn) {
+    if (!node.is_dynamic() && node.has_outer_padding_offset() && node.get_users().front()->get_preferred_impl_type() == impl_types::onednn &&
+        node.can_propagate_outer_padding()) {
         return true;
     }
 

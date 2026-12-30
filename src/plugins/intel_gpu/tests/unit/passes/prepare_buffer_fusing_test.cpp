@@ -2154,6 +2154,124 @@ TEST(prepare_buffer_fusing, disable_reshape_with_feature_upper_padding) {
         << "Reshape with feature upper padding should NOT be optimized";
 }
 
+// The batch padding of a [2, 48] input is 48 elements: 2 batches of a [4, 24] output, but 1.5 batches of a [3, 32] output.
+// In the second case no output padding describes the position of the data, so the reshape in front of a oneDNN user must be executed.
+TEST(prepare_buffer_fusing, reshape_with_batch_padding_before_onednn_user) {
+    auto& engine = get_test_engine();
+
+    struct reshape_case {
+        int64_t out_batch;
+        int64_t out_feature;
+        bool expect_optimized;
+        ov::Dimension::value_type expected_batch_padding;
+    };
+    for (const auto& c : {reshape_case{4, 24, true, 2}, reshape_case{3, 32, false, 0}}) {
+        SCOPED_TRACE("output [" + std::to_string(c.out_batch) + ", " + std::to_string(c.out_feature) + "]");
+        topology topology;
+        topology.add(input_layout("input", layout{ov::PartialShape{2, 48}, data_types::f32, format::bfyx}));
+        topology.add(activation("act", input_info("input"), activation_func::relu));
+        topology.add(reshape("reshape", input_info("act"), false, {c.out_batch, c.out_feature}, ov::PartialShape{c.out_batch, c.out_feature}));
+        topology.add(input_layout("peer", layout{ov::PartialShape{c.out_batch, c.out_feature}, data_types::f32, format::bfyx}));
+        topology.add(eltwise("output", {input_info("reshape"), input_info("peer")}, eltwise_mode::sum));
+
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        auto prog = program::build_program(engine, topology, config, false, false);
+        ASSERT_NE(prog, nullptr);
+        ASSERT_TRUE(prog->has_node("act"));
+        ASSERT_TRUE(prog->has_node("reshape"));
+
+        auto& act_node = prog->get_node("act");
+        auto act_layout = act_node.get_output_layout();
+        act_layout.data_padding = padding({1, 0, 0, 0}, {0, 0, 0, 0});
+        act_node.set_output_layout(act_layout, false);
+        auto& reshape_node = prog->get_node("reshape").as<reshape>();
+        reshape_node.get_users().front()->set_preferred_impl_type(impl_types::onednn);
+        ASSERT_TRUE(reshape_node.has_outer_padding_offset());
+
+        program_wrapper::apply_opt_pass<prepare_buffer_fusing>(*prog);
+        ASSERT_EQ(reshape_node.can_be_optimized(), c.expect_optimized);
+        ASSERT_EQ(reshape_node.get_output_layout().data_padding._lower_size[0], c.expected_batch_padding);
+    }
+}
+
+#ifdef ENABLE_ONEDNN_FOR_GPU
+// The second input of an in-place concat along batch starts 48 elements into the concat buffer. It is also read by a oneDNN
+// fully connected through a reshape to [3, 32]: 48 elements are not a whole number of batches, so the reshape is executed.
+TEST(prepare_buffer_fusing, reshape_of_in_place_concat_input_before_onednn_fc) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "oneDNN fully connected requires IMMAD support";
+    }
+
+    const size_t width = 48, rows = 3, columns = 32, fc_outputs = 4;
+    const auto in_layout0 = layout{ov::PartialShape{1, 48}, data_types::f32, format::bfyx};
+    const auto in_layout1 = layout{ov::PartialShape{2, 48}, data_types::f32, format::bfyx};
+    const auto peer_layout = layout{ov::PartialShape{3, 48}, data_types::f32, format::bfyx};
+    const auto weights_layout = layout{ov::PartialShape{4, 32}, data_types::f32, format::bfyx};
+
+    std::vector<float> in_data0(in_layout0.count()), in_data1(in_layout1.count()), weights(weights_layout.count());
+    for (size_t i = 0; i < in_data0.size(); i++) {
+        in_data0[i] = static_cast<float>(i + 1001);
+    }
+    for (size_t i = 0; i < in_data1.size(); i++) {
+        in_data1[i] = static_cast<float>(i + 1);
+    }
+    for (size_t i = 0; i < weights.size(); i++) {
+        weights[i] = static_cast<float>(i % 5) - 2.f;
+    }
+    auto in_mem0 = engine.allocate_memory(in_layout0);
+    auto in_mem1 = engine.allocate_memory(in_layout1);
+    auto peer_mem = engine.allocate_memory(peer_layout);
+    auto weights_mem = engine.allocate_memory(weights_layout);
+    set_values(in_mem0, in_data0);
+    set_values(in_mem1, in_data1);
+    set_values(peer_mem, std::vector<float>(peer_layout.count(), 0.f));
+    set_values(weights_mem, weights);
+
+    topology topology(input_layout("input0", in_layout0),
+                      input_layout("input1", in_layout1),
+                      input_layout("peer", peer_layout),
+                      data("weights", weights_mem),
+                      activation("pred0", input_info("input0"), activation_func::relu),
+                      activation("pred1", input_info("input1"), activation_func::relu),
+                      concatenation("concat", {input_info("pred0"), input_info("pred1")}, 0),
+                      eltwise("concat_out", {input_info("concat"), input_info("peer")}, eltwise_mode::sum),
+                      reshape("reshape", input_info("pred1"), false, {3, 32}, ov::PartialShape{3, 32}),
+                      fully_connected("fc", input_info("reshape"), "weights"),
+                      reorder("fc_out", input_info("fc"), format::bfyx, data_types::f32));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    const ov::intel_gpu::ImplementationDesc fc_impl = {format::bfyx, "", impl_types::onednn};
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"fc", fc_impl}}));
+    network network(engine, topology, config);
+    network.set_input_data("input0", in_mem0);
+    network.set_input_data("input1", in_mem1);
+    network.set_input_data("peer", peer_mem);
+    auto outputs = network.execute();
+    ASSERT_TRUE(network.get_primitive("concat")->can_be_optimized());
+    ASSERT_FALSE(network.get_primitive("reshape")->can_be_optimized());
+
+    cldnn::mem_lock<float, mem_lock_type::read> concat_out(outputs.at("concat_out").get_memory(), get_test_stream());
+    ASSERT_EQ(concat_out.size(), in_data0.size() + in_data1.size());
+    for (size_t i = 0; i < concat_out.size(); i++) {
+        ASSERT_EQ(concat_out[i], i < width ? in_data0[i] : in_data1[i - width]) << "i=" << i;
+    }
+    cldnn::mem_lock<float, mem_lock_type::read> fc_out(outputs.at("fc_out").get_memory(), get_test_stream());
+    ASSERT_EQ(fc_out.size(), rows * fc_outputs);
+    for (size_t row = 0; row < rows; row++) {
+        for (size_t output = 0; output < fc_outputs; output++) {
+            float expected = 0.f;
+            for (size_t i = 0; i < columns; i++) {
+                expected += in_data1[row * columns + i] * weights[output * columns + i];
+            }
+            ASSERT_NEAR(fc_out[row * fc_outputs + output], expected, 1e-2f) << "row=" << row << " output=" << output;
+        }
+    }
+}
+#endif  // ENABLE_ONEDNN_FOR_GPU
+
 TEST(prepare_buffer_fusing, in_place_crop_dynamic_batch_axis_split_with_reshape) {
     auto& engine = get_test_engine();
     tests::random_generator rg(GET_SUITE_NAME);
