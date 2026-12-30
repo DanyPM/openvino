@@ -555,6 +555,70 @@ INSTANTIATE_TEST_SUITE_P(smoke_CheckWeightlessCacheAccuracyLowPrecision,
                                                               ov::AnyMap{ov::enable_weightless("OFF"), ov::cache_mode("OPTIMIZE_SIZE")})),
                          CheckWeightlessCacheAccuracy::get_test_case_name);
 
+class CheckWeightlessCacheJoinedModel : public ::testing::Test {
+protected:
+    const std::string prefix = ov::test::utils::generateTestFilePrefix();
+    const std::string cache_dir = prefix + "_cache_dir";
+
+    void TearDown() override {
+        for (const auto* name : {"first", "second"}) {
+            std::remove((prefix + name + ".xml").c_str());
+            std::remove((prefix + name + ".bin").c_str());
+        }
+        ov::test::utils::removeFilesWithExt(cache_dir, "blob");
+        ov::test::utils::removeFilesWithExt(cache_dir, "cl_cache");
+        ov::test::utils::removeDir(cache_dir);
+    }
+};
+
+// Two models saved to their own files and joined into one: their weights differ and have the same offset, each in its file.
+TEST_F(CheckWeightlessCacheJoinedModel, smoke_SameOffsetInTwoFiles) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    const ov::Shape weights_shape{16, 16};
+    auto core = ov::test::utils::PluginCache::get().core();
+
+    const auto save = [&](const std::string& name, int seed) {
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{2, 16});
+        auto weights =
+            std::make_shared<ov::op::v0::Constant>(ov::test::utils::create_and_fill_tensor_real_distribution(ov::element::f32, weights_shape, -1, 1, seed));
+        auto matmul = std::make_shared<ov::op::v0::MatMul>(input, weights, false, true);
+        ov::pass::Serialize(prefix + name + ".xml", prefix + name + ".bin")
+            .run_on_model(std::make_shared<ov::Model>(ov::OutputVector{matmul}, ov::ParameterVector{input}));
+    };
+    save("first", 1);
+    save("second", 2);
+
+    const auto weights_offset = [](const std::shared_ptr<ov::Model>& model) {
+        const auto weights = model->get_results().at(0)->get_input_node_ptr(0)->get_input_node_ptr(1);
+        return weights->get_rt_info().at(ov::WeightlessCacheAttribute::get_type_info_static()).as<ov::WeightlessCacheAttribute>().bin_offset;
+    };
+    const auto compile = [&]() {
+        auto first = core->read_model(prefix + "first.xml");
+        auto second = core->read_model(prefix + "second.xml");
+        EXPECT_EQ(weights_offset(first), weights_offset(second));
+        second->get_parameters().at(0)->output(0).replace(first->get_results().at(0)->input_value(0));
+        auto joined = std::make_shared<ov::Model>(second->get_results(), first->get_parameters());
+        return core->compile_model(joined,
+                                   ov::test::utils::DEVICE_GPU,
+                                   {ov::cache_dir(cache_dir), ov::cache_mode(ov::CacheMode::OPTIMIZE_SIZE), ov::hint::inference_precision(ov::element::f32)});
+    };
+    auto compiled = compile();
+    auto imported = compile();
+    EXPECT_FALSE(compiled.get_property(ov::loaded_from_cache));
+    EXPECT_TRUE(imported.get_property(ov::loaded_from_cache));
+
+    const auto input = ov::test::utils::create_and_fill_tensor_real_distribution(ov::element::f32, ov::Shape{2, 16}, -1, 1, 3);
+    const auto infer = [&](ov::CompiledModel& model) {
+        auto request = model.create_infer_request();
+        request.set_input_tensor(input);
+        request.infer();
+        ov::Tensor output(request.get_output_tensor().get_element_type(), request.get_output_tensor().get_shape());
+        request.get_output_tensor().copy_to(output);
+        return output;
+    };
+    ov::test::utils::compare(infer(compiled), infer(imported), ov::element::f32);
+}
+
 TEST(smoke_CheckWeightlessCacheAccuracy, ConstantFoldingAttrPropagation) {
     const auto num_elements = 4;
     std::vector<ov::float16> data(num_elements, 0.f);

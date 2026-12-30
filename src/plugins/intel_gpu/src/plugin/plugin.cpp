@@ -37,6 +37,8 @@
 #include "openvino/core/any.hpp"
 #include "openvino/core/deprecated.hpp"
 #include "openvino/core/weights_prefetch.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/util/multi_subgraph_base.hpp"
 #include "openvino/op/util/op_types.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/visualize_tree.hpp"
@@ -214,6 +216,44 @@ void set_weightless_cache_attributes(const std::shared_ptr<const ov::Model>& mod
     }
 }
 
+void collect_weightless_constants(const std::shared_ptr<const ov::Model>& model,
+                                  std::map<size_t, std::vector<std::shared_ptr<ov::op::v0::Constant>>>& constants) {
+    const auto& type_info = ov::WeightlessCacheAttribute::get_type_info_static();
+
+    for (const auto& node : model->get_ops()) {
+        if (const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(node)) {
+            const auto& rt_info = constant->get_rt_info();
+            const auto it = rt_info.find(type_info);
+            if (it != rt_info.end() && constant->get_byte_size() != 0) {
+                constants[it->second.as<ov::WeightlessCacheAttribute>().bin_offset].push_back(constant);
+            }
+        } else if (const auto multi_subgraph = ov::as_type_ptr<ov::op::util::MultiSubGraphOp>(node)) {
+            for (const auto& body : multi_subgraph->get_functions()) {
+                collect_weightless_constants(body, constants);
+            }
+        }
+    }
+}
+
+// The import finds a constant by its offset only. In a model joined from several files, constants with different data buffers can
+// have the same offset: without the attribute, their data is stored in the blob.
+void remove_ambiguous_weightless_cache_attributes(const std::shared_ptr<const ov::Model>& model) {
+    std::map<size_t, std::vector<std::shared_ptr<ov::op::v0::Constant>>> constants;
+    collect_weightless_constants(model, constants);
+
+    for (const auto& [offset, same_offset] : constants) {
+        const auto* data = same_offset.front()->get_data_ptr();
+        const bool ambiguous = std::any_of(same_offset.begin(), same_offset.end(), [data](const std::shared_ptr<ov::op::v0::Constant>& constant) {
+            return constant->get_data_ptr() != data;
+        });
+        if (ambiguous) {
+            for (const auto& constant : same_offset) {
+                constant->get_rt_info().erase(ov::WeightlessCacheAttribute::get_type_info_static());
+            }
+        }
+    }
+}
+
 void create_weightless_cache_attributes(const std::shared_ptr<const ov::Model>& model, ExecutionConfig& config) {
     uint32_t offset = 0;
 
@@ -284,6 +324,10 @@ std::shared_ptr<ov::Model> Plugin::clone_and_transform_model(const std::shared_p
 
         if (weight_path.extension() != ".bin" && !is_weightless_cache_attributes_set(cloned_model)) {
             set_weightless_cache_attributes(cloned_model);
+        }
+        // Offloaded MoE weights are read from their file during inference, at the offset given by the attribute.
+        if (config_copy.get_offload_ratio() == 0) {
+            remove_ambiguous_weightless_cache_attributes(cloned_model);
         }
     }
     transform_model(cloned_model, config_copy, context);
