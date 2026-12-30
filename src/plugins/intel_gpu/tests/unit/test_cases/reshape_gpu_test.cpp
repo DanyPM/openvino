@@ -19,6 +19,8 @@
 #include "reshape_inst.h"
 #include "program_wrapper.h"
 
+#include <numeric>
+
 
 using namespace cldnn;
 using namespace ::tests;
@@ -1118,6 +1120,77 @@ TEST(reshape_gpu_f32, basic_runtime_static_shape) {
         ASSERT_TRUE(are_equal(input_data[i], output_ptr[i]));
     }
 }
+
+struct reshape_high_rank_params {
+    std::string name;
+    ov::PartialShape input_shape;
+    ov::PartialShape output_shape;
+    bool padded_input;
+};
+
+class reshape_gpu_f32_high_rank : public ::testing::TestWithParam<reshape_high_rank_params> {};
+
+// The reshape is a network output, so its kernel is executed and every element must keep its linear position.
+TEST_P(reshape_gpu_f32_high_rank, executed_kernel) {
+    const auto& p = GetParam();
+    auto& engine = get_test_engine();
+
+    const auto input_rank = p.input_shape.size();
+    const layout in_layout{p.input_shape, data_types::f32, format::get_default_format(input_rank)};
+    auto input = engine.allocate_memory(in_layout);
+    std::vector<float> input_data(in_layout.count());
+    std::iota(input_data.begin(), input_data.end(), 1.f);
+    set_values(input, input_data);
+
+    topology topology;
+    topology.add(input_layout("input", in_layout));
+    primitive_id reshape_input = "input";
+    if (p.padded_input) {
+        std::vector<ov::Dimension::value_type> lower(input_rank, 0);
+        std::vector<ov::Dimension::value_type> upper(input_rank, 0);
+        lower[1] = 1;
+        upper[1] = 2;
+        topology.add(reorder("padded_input", input_info("input"), in_layout.with_padding(padding(lower, upper))));
+        reshape_input = "padded_input";
+    }
+    const auto output_dims = p.output_shape.to_shape();
+    topology.add(reshape("reshape", input_info(reshape_input), false, std::vector<int64_t>(output_dims.begin(), output_dims.end()), p.output_shape));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network network(engine, topology, config);
+    network.set_input_data("input", input);
+    auto outputs = network.execute();
+
+    const auto reshape_inst = network.get_primitive("reshape");
+    ASSERT_FALSE(reshape_inst->can_be_optimized());
+    ASSERT_EQ(static_cast<bool>(reshape_inst->get_input_layout(0).data_padding), p.padded_input);
+
+    ASSERT_EQ(outputs.count("reshape"), size_t(1));
+    auto output = outputs.at("reshape").get_memory();
+    ASSERT_EQ(output->get_layout().get_partial_shape(), p.output_shape);
+    ASSERT_EQ(output->get_layout().format, format::get_default_format(p.output_shape.size()));
+
+    cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output, get_test_stream());
+    ASSERT_EQ(output_ptr.size(), input_data.size());
+    for (size_t i = 0; i < input_data.size(); i++) {
+        ASSERT_EQ(output_ptr[i], input_data[i]) << " i=" << i;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         reshape_gpu_f32_high_rank,
+                         ::testing::Values(reshape_high_rank_params{"from_7d", {2, 3, 2, 1, 2, 2, 4}, {2, 12, 2, 4}, false},
+                                           reshape_high_rank_params{"to_7d", {2, 12, 2, 4}, {2, 3, 2, 1, 2, 2, 4}, false},
+                                           reshape_high_rank_params{"from_8d", {2, 3, 2, 1, 2, 2, 2, 2}, {2, 12, 2, 4}, false},
+                                           reshape_high_rank_params{"to_8d", {2, 12, 2, 4}, {2, 3, 2, 1, 2, 2, 2, 2}, false},
+                                           reshape_high_rank_params{"from_8d_batch_1", {1, 3, 2, 1, 2, 2, 2, 2}, {1, 12, 2, 4}, false},
+                                           reshape_high_rank_params{"padded_7d_to_8d", {2, 3, 2, 1, 2, 2, 4}, {2, 3, 2, 1, 2, 2, 2, 2}, true},
+                                           reshape_high_rank_params{"padded_8d_to_7d", {2, 3, 2, 1, 2, 2, 2, 2}, {2, 3, 2, 1, 2, 2, 4}, true}),
+                         [](const ::testing::TestParamInfo<reshape_high_rank_params>& info) {
+                             return info.param.name;
+                         });
 
 struct reshape_runtime_dynamic_shape_params {
     format::type input_format;
