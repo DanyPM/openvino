@@ -69,10 +69,12 @@ public:
 /* ----------------------------------------------------------------------------------------------------- */
 #define CASE_ELTWISE_FP32_1         { 2, 16, 4, 4 }, data_types::f32, data_types::f32, format::bfyx,           data_types::f32,  format::bfyx,             eltwise_mode::sum
 #define CASE_ELTWISE_FP32_2         { 2, 16, 4, 4 }, data_types::f32, data_types::f32, format::bfzyx,          data_types::f32,  format::bfzyx,            eltwise_mode::sum
+#define CASE_ELTWISE_FP32_5D        { 2, 16, 3, 4, 4 }, data_types::f32, data_types::f32, format::bfzyx,       data_types::f32,  format::bfzyx,            eltwise_mode::sum
 #define CASE_ELTWISE_FP32_3         { 2, 32, 4, 8 }, data_types::f32, data_types::f32, format::b_fs_yx_fsv16,  data_types::f32,  format::b_fs_yx_fsv16,    eltwise_mode::sum
 #define CASE_ELTWISE_FP32_4         { 2, 16, 4, 4 }, data_types::f32, data_types::f32, format::bfwzyx,         data_types::f32,  format::bfwzyx,           eltwise_mode::sum
 #define CASE_ELTWISE_FP16_1         { 2, 16, 4, 4 }, data_types::f16, data_types::f16, format::bfyx,           data_types::f16,  format::bfyx,             eltwise_mode::sum
 #define CASE_ELTWISE_FP16_2         { 2, 16, 4, 4 }, data_types::f16, data_types::f16, format::bfzyx,          data_types::f16,  format::bfzyx,            eltwise_mode::sum
+#define CASE_ELTWISE_FP16_5D        { 2, 16, 3, 4, 4 }, data_types::f16, data_types::f16, format::bfzyx,       data_types::f16,  format::bfzyx,            eltwise_mode::sum
 #define CASE_ELTWISE_FP16_3         { 2, 32, 4, 8 }, data_types::f16, data_types::f16, format::b_fs_yx_fsv16,  data_types::f16,  format::b_fs_yx_fsv16,    eltwise_mode::sum
 #define CASE_ELTWISE_FP16_4         { 3, 32, 4, 4 }, data_types::f16, data_types::f16, format::fs_b_yx_fsv32,  data_types::f16,  format::fs_b_yx_fsv32,    eltwise_mode::sum
 #define CASE_ELTWISE_I8_1           { 2, 16, 4, 4 }, data_types::i8,  data_types::i8,  format::bfyx,           data_types::f32,  format::bfyx,             eltwise_mode::sum
@@ -610,6 +612,72 @@ INSTANTIATE_TEST_SUITE_P(fusings_gpu, eltwise_activation, ::testing::ValuesIn(st
     eltwise_test_params{ CASE_ELTWISE_FP16_FP32_1, 3, 4 },
     eltwise_test_params{ CASE_ELTWISE_FP16_FP32_2, 3, 4 },
     eltwise_test_params{ CASE_ELTWISE_FP16_FP32_3, 3, 4 }
+}));
+
+// c * tanh(x / c): a smooth limit of the values to [-c, c], then a change of sign. With c = 0.25 and inputs in [-1, 1], the largest values come close to the limit.
+class eltwise_tanh_scale : public EltwiseFusingTest {
+public:
+    void create_soft_limit(eltwise_test_params& p, const layout& input) {
+        const layout scalar{ov::PartialShape(std::vector<ov::Dimension>(p.input_size.size(), 1)), p.default_type, p.default_format};
+        create_topologies(
+            input_layout("input", input),
+            data("inverse_limit", get_mem(scalar, 4.0f)),
+            data("limit", get_mem(scalar, 0.25f)),
+            eltwise("scale_down", { input_info("input"), input_info("inverse_limit") }, eltwise_mode::prod, p.default_type),
+            activation("tanh", input_info("scale_down"), activation_func::hyperbolic_tan),
+            eltwise("scale_up", { input_info("tanh"), input_info("limit") }, eltwise_mode::prod, p.default_type),
+            activation("negative", input_info("scale_up"), activation_func::negative),
+            reorder("out", input_info("negative"), p.default_format, data_types::f32)
+        );
+        tolerance = default_tolerance(p.default_type);
+    }
+};
+
+TEST_P(eltwise_tanh_scale, basic) {
+    auto p = GetParam();
+    create_soft_limit(p, get_input_layout(p));
+    execute(p);
+}
+
+TEST_P(eltwise_tanh_scale, dynamic) {
+    auto p = GetParam();
+    cfg_fused.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    cfg_not_fused.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    create_soft_limit(p, layout{ov::PartialShape::dynamic(p.input_size.size()), p.input_type, p.input_format});
+    execute(p);
+}
+
+INSTANTIATE_TEST_SUITE_P(fusings_gpu, eltwise_tanh_scale, ::testing::ValuesIn(std::vector<eltwise_test_params>{
+    eltwise_test_params{ CASE_ELTWISE_FP16_1, 2, 5 },
+    eltwise_test_params{ CASE_ELTWISE_FP16_5D, 2, 5 },
+    eltwise_test_params{ CASE_ELTWISE_FP16_3, 2, 5 },
+    eltwise_test_params{ CASE_ELTWISE_FP32_1, 2, 5 },
+    eltwise_test_params{ CASE_ELTWISE_FP32_5D, 2, 5 },
+    eltwise_test_params{ CASE_ELTWISE_FP32_3, 2, 5 }
+}));
+
+class eltwise_tanh : public EltwiseFusingTest {};
+TEST_P(eltwise_tanh, basic) {
+    auto p = GetParam();
+    create_topologies(
+        input_layout("input", get_input_layout(p)),
+        input_layout("input2", get_input_layout2(p)),
+        eltwise("eltwise", { input_info("input"), input_info("input2") }, p.mode, p.default_type),
+        activation("tanh", input_info("eltwise"), activation_func::hyperbolic_tan),
+        reorder("out", input_info("tanh"), p.default_format, data_types::f32)
+    );
+
+    tolerance = default_tolerance(p.default_type);
+    execute(p);
+}
+
+INSTANTIATE_TEST_SUITE_P(fusings_gpu, eltwise_tanh, ::testing::ValuesIn(std::vector<eltwise_test_params>{
+    eltwise_test_params{ CASE_ELTWISE_FP16_1, 3, 4 },
+    eltwise_test_params{ CASE_ELTWISE_FP16_3, 3, 4 },
+    eltwise_test_params{ CASE_ELTWISE_FP32_1, 3, 4 },
+    eltwise_test_params{ CASE_ELTWISE_FP32_3, 3, 4 },
+    eltwise_test_params{ CASE_ELTWISE_I8_1, 4, 4 },
+    eltwise_test_params{ CASE_ELTWISE_I8_3, 4, 4 }
 }));
 
 class eltwise_quantize_fs_b_yx_fsv32 : public EltwiseFusingTest {};

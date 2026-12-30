@@ -1011,16 +1011,27 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                     return;
             }
             auto activation_func = activation_node.get_primitive()->activation_function;
-            if (supports_immad && activation_func == cldnn::activation_func::hyperbolic_tan) {
-                return;
-            }
-
 
             if (activation_func == cldnn::activation_func::swoosh) {
                 return;
             }
 
             auto& input = activation_node.get_dependency(0);
+            if (activation_func == cldnn::activation_func::hyperbolic_tan) {
+                if (input.is_type<eltwise>()) {
+                    // Eltwise never runs in oneDNN, so tanh cannot become a oneDNN post-op there.
+                    // With integer inputs only, eltwise may compute in integers, and OpenCL has no tanh for them.
+                    const auto& layouts = input.get_input_layouts();
+                    if (std::none_of(layouts.begin(), layouts.end(), [](const layout& l) {
+                            return data_type_traits::is_floating_point(l.data_type);
+                        })) {
+                        return;
+                    }
+                } else if (supports_immad) {
+                    return;
+                }
+            }
+
             if (has_fused_dynamic_quantize(input) || activation_node.get_dependencies().size() >= 3) {
                 return;
             }

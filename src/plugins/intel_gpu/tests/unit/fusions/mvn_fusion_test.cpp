@@ -307,7 +307,7 @@ INSTANTIATE_TEST_SUITE_P(fusings_gpu, mvn_scale_activation_eltwise_fp32_quantize
     mvn_test_params{ CASE_MVN_I8_5, 2, 4, 6 },
     mvn_test_params{ CASE_MVN_I8_6, 2, 4, 6 },
     mvn_test_params{ CASE_MVN_I8_7, 3, 4, 6 },
-    mvn_test_params{ CASE_MVN_I8_8, 3, 5, 6 },
+    mvn_test_params{ CASE_MVN_I8_8, 3, 3, 6 },
     mvn_test_params{ CASE_MVN_3D_I8_1, 2, 4, 6 },
     mvn_test_params{ CASE_MVN_3D_I8_2, 2, 4, 6 },
     mvn_test_params{ CASE_MVN_3D_I8_3, 2, 4, 6 },
