@@ -325,7 +325,7 @@ std::shared_ptr<ov::Model> Plugin::clone_and_transform_model(const std::shared_p
         if (weight_path.extension() != ".bin" && !is_weightless_cache_attributes_set(cloned_model)) {
             set_weightless_cache_attributes(cloned_model);
         }
-        // Offloaded MoE weights are read from their file during inference, at the offset given by the attribute.
+        // Offloaded MoE weights are only partly in memory: they cannot be stored in the blob and need the attribute.
         if (config_copy.get_offload_ratio() == 0) {
             remove_ambiguous_weightless_cache_attributes(cloned_model);
         }
