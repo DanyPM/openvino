@@ -5124,6 +5124,115 @@ TEST(convolution_int8_fw_gpu, dynamic_implementation_switch_does_not_reuse_unsan
     }
 }
 
+struct imad_input_bounds_params {
+    format::type fmt;
+    int batch;
+    int groups;
+    int input_y;
+    int input_x;
+    int filter_xy;
+    int stride;
+    int dilation;
+};
+
+struct convolution_gpu_imad_input_bounds : public ::testing::TestWithParam<imad_input_bounds_params> {
+    static std::string PrintToStringParamName(const testing::TestParamInfo<imad_input_bounds_params>& info) {
+        const auto& p = info.param;
+        return format(p.fmt).to_string() + "_b" + std::to_string(p.batch) + "_g" + std::to_string(p.groups) + "_y" + std::to_string(p.input_y) +
+               "_x" + std::to_string(p.input_x) + "_k" + std::to_string(p.filter_xy) + "_s" + std::to_string(p.stride) + "_d" + std::to_string(p.dilation);
+    }
+};
+
+// The input fills whole 4 KiB pages, so a read past the last input element leaves them. Such a read does not change the
+// output: it is only detected on devices that report page faults, when the next page is not mapped.
+// An output width of 244 selects a block of 4x4 outputs, so with a height of 1 three rows of the block are outside the output.
+// An output width of 17 selects a block of 14x1 outputs, so the last block has 3 columns.
+INSTANTIATE_TEST_SUITE_P(convolution_gpu_test,
+                         convolution_gpu_imad_input_bounds,
+                         ::testing::Values(
+                             imad_input_bounds_params{format::b_fs_yx_fsv4, 1024, 1, 1, 244, 1, 1, 1},
+                             imad_input_bounds_params{format::b_fs_yx_fsv4, 128, 1, 5, 6, 3, 1, 1},
+                             imad_input_bounds_params{format::b_fs_yx_fsv4, 64, 1, 4, 19, 3, 1, 1},
+                             imad_input_bounds_params{format::b_fs_yx_fsv4, 64, 1, 8, 16, 3, 2, 2},
+                             imad_input_bounds_params{format::b_fs_yx_fsv16, 64, 1, 4, 19, 3, 1, 1},
+                             imad_input_bounds_params{format::b_fs_yx_fsv16, 64, 8, 4, 19, 3, 1, 1}),
+                         convolution_gpu_imad_input_bounds::PrintToStringParamName);
+
+TEST_P(convolution_gpu_imad_input_bounds, basic) {
+    auto& engine = get_test_engine();
+
+    const auto& p = GetParam();
+    const int features = 16;
+    const int fsv = p.fmt == format::b_fs_yx_fsv16 ? 16 : 4;
+    const int filter_extent = (p.filter_xy - 1) * p.dilation + 1;
+    const int output_y = (p.input_y - filter_extent) / p.stride + 1;
+    const int output_x = (p.input_x - filter_extent) / p.stride + 1;
+    const auto index = [&](int b, int f, int y, int x, int size_y, int size_x) {
+        return (((b * (features / fsv) + f / fsv) * size_y + y) * size_x + x) * fsv + f % fsv;
+    };
+
+    const layout in_layout{{p.batch, features, p.input_y, p.input_x}, data_types::i8, p.fmt};
+    ASSERT_EQ(in_layout.bytes_count() % 4096, 0u);
+    std::vector<int8_t> input_data(in_layout.bytes_count());
+    for (size_t i = 0; i < input_data.size(); ++i) {
+        input_data[i] = static_cast<int8_t>(static_cast<int>(i % 251) - 125);
+    }
+    auto input_mem = engine.allocate_memory(in_layout);
+    set_values(input_mem, input_data);
+
+    // Every output feature depends only on the input feature of the same index.
+    const int ifm = features / p.groups;
+    const int filter_size = p.filter_xy * p.filter_xy;
+    std::vector<int8_t> weights_data(features * ifm * filter_size, 0);
+    for (int f = 0; f < features; ++f) {
+        for (int i = 0; i < filter_size; ++i) {
+            weights_data[(f * ifm + f % ifm) * filter_size + i] = static_cast<int8_t>(f + i + 1);
+        }
+    }
+    const bool grouped = p.groups > 1;
+    const layout weights_layout = grouped
+        ? layout{{p.groups, ifm, ifm, p.filter_xy, p.filter_xy}, data_types::i8, format::goiyx}
+        : layout{{features, features, p.filter_xy, p.filter_xy}, data_types::i8, format::bfyx};
+    auto weights_mem = engine.allocate_memory(weights_layout);
+    set_values(weights_mem, weights_data);
+
+    const ov::Strides stride(2, p.stride);
+    const ov::Strides dilation(2, p.dilation);
+    topology topology(
+        input_layout("input", in_layout),
+        data("weights", weights_mem),
+        convolution("conv", input_info("input"), "weights", no_bias, p.groups, stride, dilation, {0, 0}, {0, 0}, grouped));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    const ov::intel_gpu::ImplementationDesc conv_impl = {p.fmt, "convolution_gpu_imad", impl_types::ocl};
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"conv", conv_impl}}));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network network(engine, topology, config);
+    network.set_input_data("input", input_mem);
+
+    auto out_mem = network.execute().at("conv").get_memory();
+    ASSERT_EQ(out_mem->get_layout().format, p.fmt);
+    ASSERT_EQ(out_mem->get_layout().data_type, data_types::f32);
+    cldnn::mem_lock<float, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+
+    for (int b = 0; b < p.batch; ++b) {
+        for (int f = 0; f < features; ++f) {
+            for (int y = 0; y < output_y; ++y) {
+                for (int x = 0; x < output_x; ++x) {
+                    int expected = 0;
+                    for (int i = 0; i < filter_size; ++i) {
+                        const int in_y = y * p.stride + i / p.filter_xy * p.dilation;
+                        const int in_x = x * p.stride + i % p.filter_xy * p.dilation;
+                        expected += (f + i + 1) * input_data[index(b, f, in_y, in_x, p.input_y, p.input_x)];
+                    }
+                    ASSERT_EQ(static_cast<float>(expected), out_ptr[index(b, f, y, x, output_y, output_x)])
+                        << "b=" << b << " f=" << f << " y=" << y << " x=" << x;
+                }
+            }
+        }
+    }
+}
+
 TEST(convolution_int8_fw_gpu, quantized_convolution_u8s8f32_asymmetric_activations_per_channel_3ic_with_sub) {
     auto& engine = get_test_engine();
 

@@ -22,7 +22,7 @@
 // to do better with a mix, regular loads for inputs and block loads for weights.
 #define BLOCK_LOAD_WEIGHTS
 #endif
-// Input reading operation is always blocked.
+// b_fs_yx_fsv4 inputs are read with block reads, except in blocks whose outputs need fewer than 16 input columns.
 #define BLOCK_LOAD_INPUTS
 
 // need KERNEL width for first output + STRIDE more for each additional.
@@ -112,6 +112,13 @@ KERNEL (fused_convolution_eltwise_gpu_imad)(
     const int input_x = oc * STRIDE_SIZE_X - PADDING_SIZE_X;
     const int input_y = or * STRIDE_SIZE_Y - PADDING_SIZE_Y;
 
+    // Last input column and row, relative to the block start, that the outputs inside OUTPUT_SIZE_X and OUTPUT_SIZE_Y
+    // depend on. The input is only guaranteed to be padded up to them, so reads past them are redirected to them:
+    // the values loaded there are not used by any stored output.
+    const uint last_in_x = (OUTPUT_SIZE_X - 1 - oc) * STRIDE_SIZE_X + (FILTER_SIZE_X - 1) * DILATION_SIZE_X;
+    const uint last_in_y = (OUTPUT_SIZE_Y - 1 - or) * STRIDE_SIZE_Y + (FILTER_SIZE_Y - 1) * DILATION_SIZE_Y;
+    const uint lane_in_x = min(sglid, last_in_x);
+
     PACKED_TYPE in[IN_BLOCK_HEIGHT];
     #ifdef SHOULD_USE_DATA_ZP
         #if ((FILTER_GROUPS_NUM > 1) && (FILTER_IFM_NUM % PACK != 0))
@@ -141,7 +148,7 @@ KERNEL (fused_convolution_eltwise_gpu_imad)(
     int in_addr;
 
 #if ((FILTER_GROUPS_NUM > 1) && (FILTER_IFM_NUM % PACK != 0))
-    int in_start_addr = INPUT0_GET_INDEX(batch, 0, input_y, input_x + sglid);
+    int in_start_addr = INPUT0_GET_INDEX(batch, 0, input_y, input_x + lane_in_x);
 #endif
 
 #ifdef BLOCK_LOAD_WEIGHTS
@@ -166,13 +173,13 @@ KERNEL (fused_convolution_eltwise_gpu_imad)(
             #if ((FILTER_GROUPS_NUM > 1) && (FILTER_IFM_NUM % PACK != 0))
                 int feature_location = kd * PACK + g * FILTER_IFM_NUM;
             #else
-                in_addr = INPUT0_GET_INDEX(batch, (kd + g * CEIL_DIV(FILTER_IFM_NUM, PACK)) * PACK, input_y, input_x + sglid);
+                in_addr = INPUT0_GET_INDEX(batch, (kd + g * CEIL_DIV(FILTER_IFM_NUM, PACK)) * PACK, input_y, input_x + lane_in_x);
             #endif
         #else
             #ifdef BLOCK_LOAD_INPUTS
                 in_addr = INPUT0_OFFSET + (kd + g * CEIL_DIV(FILTER_IFM_NUM, PACK)) * INPUT0_FEATURE_PITCH + input_y * INPUT0_Y_PITCH + input_x;
             #else
-                in_addr = INPUT0_OFFSET + (kd + g * CEIL_DIV(FILTER_IFM_NUM, PACK)) * INPUT0_FEATURE_PITCH + input_y * INPUT0_Y_PITCH + input_x + sglid;
+                in_addr = INPUT0_OFFSET + (kd + g * CEIL_DIV(FILTER_IFM_NUM, PACK)) * INPUT0_FEATURE_PITCH + input_y * INPUT0_Y_PITCH + input_x + lane_in_x;
             #endif
             in_addr += batch * input_size;  // adjust for batching
         #endif
@@ -218,7 +225,7 @@ KERNEL (fused_convolution_eltwise_gpu_imad)(
                         } else {
                     #endif
                     INPUT0_TYPE* input_int8_arr = (INPUT0_TYPE*) &in[reg];
-                    in_addr = in_start_addr + reg * INPUT0_Y_PITCH * FSV;
+                    in_addr = in_start_addr + min(reg, last_in_y) * INPUT0_Y_PITCH * FSV;
                     uint valid_ifm_in_pack_input = (kd + 1) * PACK <= FILTER_IFM_NUM ? PACK : (FILTER_IFM_NUM % PACK);
                     for (uint v = 0; v < valid_ifm_in_pack_input; v++) {
                         int f_addr = ((feature_location + v) / FSV + INPUT0_PAD_BEFORE_FEATURE_NUM / FSV) * \
@@ -238,11 +245,15 @@ KERNEL (fused_convolution_eltwise_gpu_imad)(
                         else
                     #endif
                         in[reg] = *(__global PACKED_TYPE*)(conv_input + in_addr);
-                        in_addr += (INPUT0_SIZE_X + IWPAD) * 16;
+                        if (reg < last_in_y)
+                            in_addr += (INPUT0_SIZE_X + IWPAD) * 16;
                 #endif
             #else
                 #ifdef BLOCK_LOAD_INPUTS
-                    in[reg] = AS_PACKED_TYPE(_sub_group_block_read((const __global uint*) &conv_input[in_addr]));
+                    if (last_in_x >= SIMD_SIZE - 1)
+                        in[reg] = AS_PACKED_TYPE(_sub_group_block_read((const __global uint*) &conv_input[in_addr]));
+                    else
+                        in[reg] = AS_PACKED_TYPE(conv_input[in_addr + lane_in_x]);
                     #ifdef SHOULD_USE_DATA_ZP
                         if (input_on_padding)
                             in[reg] = data_zp_val;
@@ -255,7 +266,8 @@ KERNEL (fused_convolution_eltwise_gpu_imad)(
                     #endif
                             in[reg] = AS_PACKED_TYPE(conv_input[in_addr]); // read SIMD_SIZE elements wide
                 #endif
-                in_addr += (INPUT0_SIZE_X + IWPAD); // move to next row down
+                if (reg < last_in_y)
+                    in_addr += (INPUT0_SIZE_X + IWPAD); // move to next row down
             #endif
         }
 
