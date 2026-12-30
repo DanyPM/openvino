@@ -2866,6 +2866,8 @@ TEST_P(CachingTest, Load_threads) {
             for (int i = 0; i < THREADS_COUNT; i++) {
                 threads[i].join();
             }
+            // Each compiled model keeps its executor threads alive.
+            comp_models.clear();
         });
         index++;
     } while (duration_cast<milliseconds>(high_resolution_clock::now() - start).count() < TEST_DURATION_MS);
