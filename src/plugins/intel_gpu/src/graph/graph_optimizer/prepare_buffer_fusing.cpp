@@ -428,6 +428,14 @@ static bool is_optimizable_padding_for_crop(const crop_node& node,
         return false;
     }
 
+    // A view on a producer padded along feature is supported only when the producer is itself an in-place crop.
+    // Another padded producer, such as an input of an in-place concat, is read by an executed crop.
+    const auto& producer = node.get_dependency(0);
+    const bool is_producer_in_place_crop = producer.is_type<crop>() && producer.can_be_optimized();
+    if (!is_producer_in_place_crop && (input_layout.data_padding._lower_size[1] != 0 || input_layout.data_padding._upper_size[1] != 0)) {
+        return false;
+    }
+
     // For static shape, gemm ref kernel is selected if there is padding on the feature, x, or y axes.
     // In such cases, do not optimize out this crop to use the opt kernel.
     // TODO: Modify gemm_tiled_opt kernel to support padding even in static shape.
@@ -808,16 +816,11 @@ bool crop_in_place_optimization::update_in_place_crop_padding_along_feature(cons
     const auto& crop_size = crop_layout.get_tensor();
     const auto& out_pad = crop_layout.data_padding;
 
-    auto opt_lower_pad = offsets.feature[0];
-    auto opt_upper_pad = input_layout.feature() - offsets.feature[0] - crop_size.feature[0];
-
-    auto& dep = node.get_dependency(0);
-    //  feature num of pad should be accumulated if dep has been optimized out.
-    if (dep.is_type<crop>() && dep.can_be_optimized()) {
-        auto dep_pad = dep.get_output_layout().data_padding;
-        opt_lower_pad += dep_pad._lower_size[1];
-        opt_upper_pad += dep_pad._upper_size[1];
-    }
+    // The input is padded along feature when it is the output of an in-place crop. At runtime only input_layout has the sizes of
+    // this padding: the layout of a dynamic program node has none.
+    const auto& input_pad = input_layout.data_padding;
+    auto opt_lower_pad = input_pad._lower_size[1] + offsets.feature[0];
+    auto opt_upper_pad = input_pad._upper_size[1] + input_layout.feature() - offsets.feature[0] - crop_size.feature[0];
     std::vector<ov::Dimension::value_type> lower_sizes;
     lower_sizes.push_back(out_pad._lower_size[0]);
     lower_sizes.push_back(opt_lower_pad);

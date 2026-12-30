@@ -896,6 +896,223 @@ TEST(prepare_buffer_fusing, in_place_crop_static) {
         ASSERT_EQ(output_ptr_2[i], out2[i]);
 }
 
+// Features [offset, offset + count) of every batch of a [batch, features, width] tensor.
+static std::vector<float> take_features(const std::vector<float>& data, size_t batch, size_t features, size_t width, size_t offset, size_t count) {
+    std::vector<float> result;
+    for (size_t b = 0; b < batch; b++) {
+        const auto begin = data.begin() + (b * features + offset) * width;
+        result.insert(result.end(), begin, begin + count * width);
+    }
+    return result;
+}
+
+struct crop_of_in_place_concat_input_params {
+    int64_t batch;
+    size_t cropped_input;
+};
+
+// An input of an in-place concat along feature is a padded slot of the concat buffer. A crop of this input must read the slot:
+// the second input starts after the features of the first one, and with batch > 1 the batch pitch is the one of the concat.
+class crop_of_in_place_concat_input : public ::testing::TestWithParam<crop_of_in_place_concat_input_params> {};
+
+TEST_P(crop_of_in_place_concat_input, reads_its_own_slot) {
+    auto& engine = get_test_engine();
+    const auto& p = GetParam();
+    const size_t batch = static_cast<size_t>(p.batch), features = 4, width = 16, crop_offset = 1, crop_features = 3;
+
+    const auto in_layout = layout{ov::PartialShape{p.batch, 4, 16}, data_types::f32, format::bfyx};
+    const auto concat_peer_layout = layout{ov::PartialShape{p.batch, 8, 16}, data_types::f32, format::bfyx};
+    const auto crop_peer_layout = layout{ov::PartialShape{p.batch, 3, 16}, data_types::f32, format::bfyx};
+
+    std::vector<std::vector<float>> in_data(2, std::vector<float>(in_layout.count()));
+    for (size_t i = 0; i < in_layout.count(); i++) {
+        in_data[0][i] = static_cast<float>(i + 1);
+        in_data[1][i] = static_cast<float>(i + 1001);
+    }
+    auto in_mem0 = engine.allocate_memory(in_layout);
+    auto in_mem1 = engine.allocate_memory(in_layout);
+    auto concat_peer_mem = engine.allocate_memory(concat_peer_layout);
+    auto crop_peer_mem = engine.allocate_memory(crop_peer_layout);
+    set_values(in_mem0, in_data[0]);
+    set_values(in_mem1, in_data[1]);
+    set_values(concat_peer_mem, std::vector<float>(concat_peer_layout.count(), 0.f));
+    set_values(crop_peer_mem, std::vector<float>(crop_peer_layout.count(), 0.f));
+
+    topology topology(input_layout("input0", in_layout),
+                      input_layout("input1", in_layout),
+                      input_layout("concat_peer", concat_peer_layout),
+                      input_layout("crop_peer", crop_peer_layout),
+                      activation("pred0", input_info("input0"), activation_func::relu),
+                      activation("pred1", input_info("input1"), activation_func::relu),
+                      concatenation("concat", {input_info("pred0"), input_info("pred1")}, 1),
+                      crop("crop", input_info("pred" + std::to_string(p.cropped_input)), crop_peer_layout.get_tensor(), tensor(0, 1, 0, 0)),
+                      eltwise("concat_out", {input_info("concat"), input_info("concat_peer")}, eltwise_mode::sum),
+                      eltwise("crop_out", {input_info("crop"), input_info("crop_peer")}, eltwise_mode::sum));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network network(engine, topology, config);
+    network.set_input_data("input0", in_mem0);
+    network.set_input_data("input1", in_mem1);
+    network.set_input_data("concat_peer", concat_peer_mem);
+    network.set_input_data("crop_peer", crop_peer_mem);
+    auto outputs = network.execute();
+
+    std::vector<float> expected_concat;
+    for (size_t b = 0; b < batch; b++) {
+        for (const auto& data : in_data) {
+            const auto begin = data.begin() + b * features * width;
+            expected_concat.insert(expected_concat.end(), begin, begin + features * width);
+        }
+    }
+    ASSERT_EQ(get_output_values_to_float(network, outputs.at("concat_out")), expected_concat);
+    ASSERT_EQ(get_output_values_to_float(network, outputs.at("crop_out")),
+              take_features(in_data[p.cropped_input], batch, features, width, crop_offset, crop_features));
+
+    ASSERT_TRUE(network.get_primitive("concat")->can_be_optimized());
+    ASSERT_FALSE(network.get_primitive("crop")->can_be_optimized());
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         crop_of_in_place_concat_input,
+                         ::testing::Values(crop_of_in_place_concat_input_params{1, 1},
+                                           crop_of_in_place_concat_input_params{2, 0},
+                                           crop_of_in_place_concat_input_params{2, 1}),
+                         [](const ::testing::TestParamInfo<crop_of_in_place_concat_input_params>& info) {
+                             return "b" + std::to_string(info.param.batch) + "_input" + std::to_string(info.param.cropped_input);
+                         });
+
+// The feature padding of an in-place crop is accumulated into a crop of it, so both stay views on the same buffer.
+TEST(prepare_buffer_fusing, in_place_crop_of_in_place_crop_static) {
+    auto& engine = get_test_engine();
+    const int64_t batch = 2;
+    const size_t features = 8, width = 16;
+    const auto in_layout = layout{ov::PartialShape{batch, 8, 16}, data_types::f32, format::bfyx};
+    const auto crop1_layout = layout{ov::PartialShape{batch, 4, 16}, data_types::f32, format::bfyx};
+    const auto crop2_layout = layout{ov::PartialShape{batch, 2, 16}, data_types::f32, format::bfyx};
+
+    std::vector<float> in_data(in_layout.count());
+    for (size_t i = 0; i < in_data.size(); i++) {
+        in_data[i] = static_cast<float>(i + 1);
+    }
+    auto in_mem = engine.allocate_memory(in_layout);
+    auto peer_mem = engine.allocate_memory(crop2_layout);
+    set_values(in_mem, in_data);
+    set_values(peer_mem, std::vector<float>(crop2_layout.count(), 0.f));
+
+    topology topology(input_layout("input", in_layout),
+                      input_layout("peer", crop2_layout),
+                      activation("act", input_info("input"), activation_func::relu),
+                      crop("crop1", input_info("act"), crop1_layout.get_tensor(), tensor(0, 2, 0, 0)),
+                      crop("crop2", input_info("crop1"), crop2_layout.get_tensor(), tensor(0, 1, 0, 0)),
+                      eltwise("output", {input_info("crop2"), input_info("peer")}, eltwise_mode::sum));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network network(engine, topology, config);
+    network.set_input_data("input", in_mem);
+    network.set_input_data("peer", peer_mem);
+    auto outputs = network.execute();
+
+    ASSERT_EQ(get_output_values_to_float(network, outputs.at("output")), take_features(in_data, static_cast<size_t>(batch), features, width, 3, 2));
+    ASSERT_TRUE(network.get_primitive("crop1")->can_be_optimized());
+    ASSERT_TRUE(network.get_primitive("crop2")->can_be_optimized());
+}
+
+// Same with a dynamic batch, where the sizes of the feature padding are known only at runtime.
+TEST(prepare_buffer_fusing, in_place_crop_of_in_place_crop_dynamic) {
+    auto& engine = get_test_engine();
+    const int64_t axis = 1, batch = 2;
+    const size_t features = 8, width = 16;
+    const auto op_mode = cldnn::crop_ngraph_op_mode::split;
+
+    const auto in_layout = layout{ov::PartialShape{batch, 8, 16}, data_types::f32, format::bfyx};
+    const auto peer_layout = layout{ov::PartialShape{batch, 2, 16}, data_types::f32, format::bfyx};
+
+    std::vector<float> in_data(in_layout.count());
+    for (size_t i = 0; i < in_data.size(); i++) {
+        in_data[i] = static_cast<float>(i + 1);
+    }
+    auto in_mem = engine.allocate_memory(in_layout);
+    auto peer_mem = engine.allocate_memory(peer_layout);
+    auto axis_mem = engine.allocate_memory({ov::PartialShape{}, data_types::i64, format::bfyx});
+    set_values(in_mem, in_data);
+    set_values(peer_mem, std::vector<float>(peer_layout.count(), 0.f));
+    set_values<int64_t>(axis_mem, {axis});
+
+    topology topology(input_layout("input", layout{ov::PartialShape{-1, 8, 16}, data_types::f32, format::bfyx}),
+                      input_layout("peer", layout{ov::PartialShape{-1, 2, 16}, data_types::f32, format::bfyx}),
+                      data("axis", axis_mem),
+                      activation("act", input_info("input"), activation_func::relu),
+                      crop("crop1", {input_info("act"), input_info("axis")}, tensor(1), tensor(0), op_mode, 1, axis, 2),
+                      crop("crop2", {input_info("crop1"), input_info("axis")}, tensor(1), tensor(0), op_mode, 1, axis, 2),
+                      eltwise("output", {input_info("crop2"), input_info("peer")}, eltwise_mode::sum));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network network(engine, topology, config);
+    network.set_input_data("input", in_mem);
+    network.set_input_data("peer", peer_mem);
+    auto outputs = network.execute();
+
+    ASSERT_EQ(get_output_values_to_float(network, outputs.at("output")), take_features(in_data, static_cast<size_t>(batch), features, width, 6, 2));
+    ASSERT_TRUE(network.get_primitive("crop1")->can_be_optimized());
+    ASSERT_TRUE(network.get_primitive("crop2")->can_be_optimized());
+}
+
+// At runtime an in-place crop propagates its feature padding to an in-place unsqueeze. A crop of the unsqueeze output has a padded
+// producer that is not a crop, so it must be executed, while the first crop stays a view.
+TEST(prepare_buffer_fusing, crop_of_unsqueeze_padded_by_in_place_crop_dynamic) {
+    auto& engine = get_test_engine();
+    const int64_t axis = 1, batch = 2;
+    const size_t features = 8, width = 16;
+    const auto op_mode = cldnn::crop_ngraph_op_mode::variadic_split;
+
+    const auto in_layout = layout{ov::PartialShape{batch, 8, 16}, data_types::f32, format::bfyx};
+    const auto peer_layout = layout{ov::PartialShape{batch, 3, 1, 16}, data_types::f32, format::bfyx};
+
+    std::vector<float> in_data(in_layout.count());
+    for (size_t i = 0; i < in_data.size(); i++) {
+        in_data[i] = static_cast<float>(i + 1);
+    }
+    auto in_mem = engine.allocate_memory(in_layout);
+    auto peer_mem = engine.allocate_memory(peer_layout);
+    auto axis_mem = engine.allocate_memory({ov::PartialShape{}, data_types::i64, format::bfyx});
+    auto lengths1_mem = engine.allocate_memory({ov::PartialShape{2}, data_types::i64, format::bfyx});
+    auto lengths2_mem = engine.allocate_memory({ov::PartialShape{2}, data_types::i64, format::bfyx});
+    set_values(in_mem, in_data);
+    set_values(peer_mem, std::vector<float>(peer_layout.count(), 0.f));
+    set_values<int64_t>(axis_mem, {axis});
+    set_values<int64_t>(lengths1_mem, {4, 4});
+    set_values<int64_t>(lengths2_mem, {1, 3});
+
+    topology topology(
+        input_layout("input", layout{ov::PartialShape{-1, 8, 16}, data_types::f32, format::bfyx}),
+        input_layout("peer", layout{ov::PartialShape{-1, 3, 1, 16}, data_types::f32, format::bfyx}),
+        data("axis", axis_mem),
+        data("lengths1", lengths1_mem),
+        data("lengths2", lengths2_mem),
+        activation("act", input_info("input"), activation_func::relu),
+        crop("crop1", {input_info("act"), input_info("axis"), input_info("lengths1")}, tensor(1), tensor(0), op_mode, 1, axis),
+        reshape("unsqueeze", input_info("crop1"), false, std::vector<int64_t>{2}, ov::PartialShape{-1, 4, 1, 16}, reshape::reshape_mode::unsqueeze),
+        crop("crop2", {input_info("unsqueeze"), input_info("axis"), input_info("lengths2")}, tensor(1), tensor(0), op_mode, 1, axis),
+        eltwise("output", {input_info("crop2"), input_info("peer")}, eltwise_mode::sum));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network network(engine, topology, config);
+    network.set_input_data("input", in_mem);
+    network.set_input_data("peer", peer_mem);
+    auto outputs = network.execute();
+
+    ASSERT_EQ(get_output_values_to_float(network, outputs.at("output")), take_features(in_data, static_cast<size_t>(batch), features, width, 5, 3));
+    ASSERT_TRUE(network.get_primitive("crop1")->can_be_optimized());
+    ASSERT_TRUE(network.get_primitive("crop2")->get_node().can_be_optimized());
+    ASSERT_FALSE(network.get_primitive("crop2")->can_be_optimized());
+}
+
 TEST(prepare_buffer_fusing, disable_crop_buffer_fusing_with_shift_right_padding) {
     auto& engine = get_test_engine();
 
