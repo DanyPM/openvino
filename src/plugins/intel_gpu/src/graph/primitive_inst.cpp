@@ -2399,8 +2399,9 @@ void primitive_inst::do_runtime_skip_permute() {
     auto desc = get_node().as<permute>().get_primitive();
     auto input_shape = _impl_params->get_input_layout(0).get_shape();
     const auto& permute_order = desc->permute_order;
+    // The buffer is reused as is, so neither layout can have a padding.
     // Can skip if the transposed dim keeps the original order
-    bool can_skip = true;
+    bool can_skip = !_impl_params->get_input_layout(0).data_padding && !_impl_params->get_output_layout().data_padding;
     auto permute_dest = permute_order;
     for (size_t i = 0; i < permute_order.size(); ++i) {
         permute_dest[permute_order[i]] = static_cast<uint16_t>(i);

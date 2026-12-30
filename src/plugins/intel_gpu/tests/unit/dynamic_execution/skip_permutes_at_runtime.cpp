@@ -5,6 +5,7 @@
 #include "test_utils.h"
 
 #include <intel_gpu/primitives/activation.hpp>
+#include <intel_gpu/primitives/convolution.hpp>
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/permute.hpp>
 #include <intel_gpu/primitives/reorder.hpp>
@@ -15,6 +16,7 @@
 
 #include <cmath>
 #include <algorithm>
+#include <numeric>
 
 using namespace cldnn;
 using namespace ::tests;
@@ -81,6 +83,67 @@ INSTANTIATE_TEST_SUITE_P(smoke, skip_permute_at_runtime_test,
         { layout{ov::PartialShape{1, 1, 1, 1, 4, 2}, data_types::f16, format::bfwzyx}, {4, 5, 2, 3, 0, 1}, true, true },
         { layout{ov::PartialShape{1, 1, 3, 1, 4, 2}, data_types::f16, format::bfwzyx}, {4, 5, 2, 3, 0, 1}, true, false },
     }));
+
+// convolution_gpu_bfyx_os_iyx_osv16 reads its input with a physical padding, which is added to the output of the node before it
+static void test_skip_permute_with_padding(bool padded_input) {
+    auto& engine = get_test_engine();
+    const ov::PartialShape input_shape = {1, 1, 3, 5};
+    const int channels = padded_input ? 1 : 3;
+    auto dynamic_shape = input_shape;
+    dynamic_shape[3] = ov::Dimension::dynamic();
+
+    auto input_mem = engine.allocate_memory({input_shape, data_types::f32, format::bfyx});
+    std::vector<float> input(input_mem->count());
+    std::iota(input.begin(), input.end(), 1.f);
+    set_values(input_mem, input);
+    auto weights_mem = engine.allocate_memory({ov::PartialShape{1, channels, 3, 3}, data_types::f32, format::bfyx});
+    set_values(weights_mem, std::vector<float>(weights_mem->count(), 1.f));
+
+    topology topology(input_layout("input", layout{dynamic_shape, data_types::f32, format::bfyx}),
+                      data("weights", weights_mem),
+                      activation("producer", input_info("input"), activation_func::relu),
+                      permute("permute", input_info("producer"), {0, 2, 1, 3}),
+                      convolution("conv", input_info(padded_input ? "producer" : "permute"), "weights", "", 1, {1, 1}, {1, 1}, {1, 1}, {1, 1}, false),
+                      reorder("conv_output", input_info("conv"), format::bfyx, data_types::f32),
+                      reorder("permute_output", input_info("permute"), format::bfyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    ov::intel_gpu::ImplementationDesc conv_impl = { format::bfyx, "convolution_gpu_bfyx_os_iyx_osv16", impl_types::ocl };
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{ { "conv", conv_impl } }));
+
+    network network(engine, topology, config);
+    network.set_input_data("input", input_mem);
+    auto outputs = network.execute();
+
+    const auto permute_inst = network.get_primitive("permute");
+    const auto params = permute_inst->get_impl_params();
+    const auto& padded_layout = padded_input ? params->get_input_layout(0) : params->get_output_layout();
+    ASSERT_TRUE(static_cast<bool>(padded_layout.data_padding));
+    ASSERT_FALSE(permute_inst->can_be_optimized());
+
+    mem_lock<float> permute_output(outputs.at("permute_output").get_memory(), get_test_stream());
+    for (size_t i = 0; i < input.size(); ++i) {
+        ASSERT_EQ(permute_output[i], input[i]) << "Mismatch at index " << i;
+    }
+
+    // All weights are 1: each output is the sum of the 3x3 neighbours in all channels
+    const std::vector<float> expected = padded_input ? std::vector<float>{16, 27, 33, 39, 28, 39, 63, 72, 81, 57, 36, 57, 63, 69, 48}
+                                                     : std::vector<float>{39, 63, 72, 81, 57};
+    mem_lock<float> conv_output(outputs.at("conv_output").get_memory(), get_test_stream());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        ASSERT_EQ(conv_output[i], expected[i]) << "Mismatch at index " << i;
+    }
+}
+
+TEST(skip_permute_at_runtime, padded_output_is_not_skipped) {
+    test_skip_permute_with_padding(false);
+}
+
+TEST(skip_permute_at_runtime, padded_input_is_not_skipped) {
+    test_skip_permute_with_padding(true);
+}
 
 TEST(skip_permute_at_runtime, dynamic_remote_output_does_not_alias_producer) {
     auto& engine = get_test_engine();
