@@ -312,6 +312,8 @@ public:
     }
 
     void TearDown() override {
+        // A target that no core has loaded holds a raw pointer to mockPlugin, and the next test would get it.
+        make_std_function<void()>("ClearTargets")();
         for (const auto& model : comp_models) {
             EXPECT_TRUE(Mock::VerifyAndClearExpectations(model.get()));
         }
