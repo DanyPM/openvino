@@ -3234,6 +3234,60 @@ TEST_P(CachingTest, import_from_compiled_blob_preserves_import_properties) {
     });
 }
 
+// The .bin file with the name of the model is used as the weights path only if the model file has the .xml extension.
+TEST_P(CachingTest, import_does_not_set_weights_path_without_xml_extension) {
+    if (m_type != TestLoadType::EModelName) {
+        GTEST_SKIP() << "The weights path is deduced from the model path only";
+    }
+    const auto ir_name = modelName;
+    modelName = ir_name.substr(0, ir_name.rfind('.')) + ".model";
+    std::filesystem::rename(ir_name, modelName);
+    ASSERT_TRUE(ov::util::file_exists(weightsName));
+
+    ON_CALL(*mockPlugin, get_property(ov::supported_properties.name(), _))
+        .WillByDefault(Invoke([&](const std::string&, const ov::AnyMap&) {
+            return std::vector<ov::PropertyName>{ov::supported_properties.name(),
+                                                 ov::device::capabilities.name(),
+                                                 ov::device::architecture.name(),
+                                                 ov::weights_path.name()};
+        }));
+    size_t imports = 0;
+    const auto check_import = [&](const ov::AnyMap& config) {
+        ++imports;
+        EXPECT_EQ(config.count(ov::weights_path.name()), 0);
+        return create_mock_compiled_model(m_models.begin()->second, mockPlugin);
+    };
+    EXPECT_CALL(*mockPlugin, get_property(_, _)).Times(AnyNumber());
+    EXPECT_CALL(*mockPlugin, query_model(_, _)).Times(AnyNumber());
+    EXPECT_CALL(*mockPlugin, compile_model(A<const std::shared_ptr<const ov::Model>&>(), _)).Times(1);
+    EXPECT_CALL(*mockPlugin, OnCompileModelFromFile()).Times(AnyNumber());
+    EXPECT_CALL(*mockPlugin, import_model(A<std::istream&>(), _))
+        .Times(AnyNumber())
+        .WillRepeatedly(Invoke([&](std::istream&, const ov::AnyMap& config) {
+            return check_import(config);
+        }));
+    EXPECT_CALL(*mockPlugin, import_model(A<const ov::Tensor&>(), _))
+        .Times(AnyNumber())
+        .WillRepeatedly(Invoke([&](const ov::Tensor&, const ov::AnyMap& config) {
+            return check_import(config);
+        }));
+    m_post_mock_net_callbacks.emplace_back([&](MockICompiledModelImpl& net) {
+        EXPECT_CALL(net, export_model(_)).Times(1);
+    });
+
+    testLoad([&](ov::Core& core) {
+        const auto cache_config = ov::AnyMap{{ov::cache_path(m_cacheDir)}};
+        m_testFunctionWithCfg(core, cache_config);
+        EXPECT_EQ(imports, 0);
+        m_testFunctionWithCfg(core, cache_config);
+        EXPECT_EQ(imports, 1);
+
+        const auto compiled_blob = ov::Tensor(ov::element::u8, ov::Shape{100});
+        m_testFunctionWithCfg(core, {{ov::hint::compiled_blob(compiled_blob)}});
+        EXPECT_EQ(imports, 2);
+    });
+}
+
 TEST_P(CachingTest, import_from_cache_model_by_custom_model_rt_info) {
     ON_CALL(*mockPlugin, import_model(A<const ov::Tensor&>(), _))
         .WillByDefault(Invoke([&](const ov::Tensor& itensor, const ov::AnyMap& config) {

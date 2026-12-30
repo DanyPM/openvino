@@ -372,6 +372,17 @@ std::filesystem::path extract_weight_path(const std::string& compiled_properties
     }
 }
 
+// Returns the path of the weights file stored next to an IR model, or an empty path if there is no such file.
+// Other formats can store an index as the offset of a constant, which must not be used as a position in a file.
+std::filesystem::path find_ir_weights_path(const std::filesystem::path& model_path) {
+    if (model_path.extension() != ".xml") {
+        return {};
+    }
+    auto weights_path = model_path;
+    weights_path.replace_extension(".bin");
+    return ov::util::file_exists(weights_path) ? weights_path : std::filesystem::path{};
+}
+
 using model_hint_t = std::variant<std::shared_ptr<const ov::Model>, std::filesystem::path>;
 
 ov::SoPtr<ov::ICompiledModel> import_compiled_model(const ov::Plugin& plugin,
@@ -402,9 +413,7 @@ ov::SoPtr<ov::ICompiledModel> import_compiled_model(const ov::Plugin& plugin,
         },
         [&cfg, &plugin](const std::filesystem::path& model_path) {
             if (cfg.count(ov::weights_path.name()) == 0 && plugin.is_property_supported(ov::weights_path.name())) {
-                std::filesystem::path weights_path{model_path};
-                weights_path.replace_extension(".bin");
-                if (ov::util::file_exists(weights_path)) {
+                if (const auto weights_path = find_ir_weights_path(model_path); !weights_path.empty()) {
                     cfg[ov::weights_path.name()] = ov::util::path_to_string(weights_path);
                 }
             }
@@ -2155,9 +2164,11 @@ ov::SoPtr<ov::ICompiledModel> ov::CoreImpl::load_model_from_cache(
                         path_hint != update_config.end()) {
                         weights_path = path_hint->second.as<std::string>();
                     } else if (weights_path = extract_weight_path(header.get_runtime_info()); weights_path.empty()) {
-                        weights_path = cache_content.m_model_path;
+                        weights_path = find_ir_weights_path(cache_content.m_model_path);
                     }
-                    weights_path.replace_extension(".bin");
+                    if (!weights_path.empty()) {
+                        weights_path.replace_extension(".bin");
+                    }
 
                     if (ov::util::file_exists(weights_path)) {
                         update_config[ov::weights_path.name()] = util::path_to_string(weights_path);
