@@ -2087,7 +2087,8 @@ void program::load(cldnn::BinaryInputBuffer& ib,
                    std::shared_ptr<ov::intel_gpu::GpuWeightlessCacheMap> cache_attr_map) {
     init_program();
 
-    std::shared_ptr<WeightsMemory> weights_memory = nullptr;
+    // Set only for the inner program of a loop or a condition: its own config does not enable weightless mode.
+    std::shared_ptr<WeightsMemory> weights_memory = ib.get_weights_memory();
     std::string weights_path = _config.get_weights_path();
     if (_config.get_enable_weightless()) {
         if (model_ptr) {
@@ -2101,6 +2102,7 @@ void program::load(cldnn::BinaryInputBuffer& ib,
         } else {
             OPENVINO_THROW("Weights path or model is required for cache mode OPTIMIZE_SIZE");
         }
+        ib.set_weights_memory(weights_memory);
     }
 
     memory_ptr host_buffer_base_ptr = nullptr;

@@ -37,6 +37,7 @@
 #include "openvino/core/any.hpp"
 #include "openvino/core/deprecated.hpp"
 #include "openvino/core/weights_prefetch.hpp"
+#include "openvino/op/util/multi_subgraph_base.hpp"
 #include "openvino/op/util/op_types.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/visualize_tree.hpp"
@@ -193,6 +194,12 @@ bool is_weightless_cache_attributes_set(const std::shared_ptr<const ov::Model>& 
 
             if (it != rtInfo.end()) {
                 return true;
+            }
+        } else if (const auto sub_graph_op = ov::as_type_ptr<const ov::op::util::MultiSubGraphOp>(node)) {
+            for (size_t i = 0; i < sub_graph_op->get_internal_subgraphs_size(); i++) {
+                if (is_weightless_cache_attributes_set(sub_graph_op->get_function(i))) {
+                    return true;
+                }
             }
         }
     }

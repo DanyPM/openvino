@@ -5,6 +5,7 @@
 #pragma once
 #include <algorithm>
 #include <climits>
+#include <cstring>
 #include <variant>
 
 #include "intel_gpu/graph/network.hpp"
@@ -16,7 +17,7 @@
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
-#include "openvino/op/tensor_iterator.hpp"
+#include "openvino/op/util/multi_subgraph_base.hpp"
 #include "openvino/op/util/op_types.hpp"
 #include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/manager.hpp"
@@ -69,11 +70,27 @@ public:
         if (const_it == offset_to_constant_map.end()) {
             OPENVINO_THROW("Constant with bin_offset ", bin_offset, " not found in the model");
         }
+        OPENVINO_ASSERT(const_it->second != nullptr, "Constants with different data have the same bin_offset ", bin_offset);
         auto const_ptr = const_it->second;
         return const_ptr;
     }
 
 private:
+    // Constants that come from different files can have the same offset. A null entry marks an offset shared by different data.
+    void add_constant(size_t bin_offset, const std::shared_ptr<ov::op::v0::Constant>& constant) {
+        const auto [it, inserted] = offset_to_constant_map.emplace(bin_offset, constant);
+        auto& known = it->second;
+        if (inserted || known == nullptr) {
+            return;
+        }
+        const auto common_size = std::min(known->get_byte_size(), constant->get_byte_size());
+        if (known->get_data_ptr() != constant->get_data_ptr() && std::memcmp(known->get_data_ptr(), constant->get_data_ptr(), common_size) != 0) {
+            known = nullptr;
+        } else if (constant->get_byte_size() > known->get_byte_size()) {
+            known = constant;
+        }
+    }
+
     void fill_offset_to_constant_map(std::shared_ptr<const ov::Model> model, std::shared_ptr<ov::intel_gpu::GpuWeightlessCacheMap> cache_attr_map = nullptr) {
         const auto& ops = model->get_ops();
 
@@ -84,7 +101,7 @@ private:
                     if (it != cache_attr_map->end()) {
                         auto attr = it->second;
                         auto const_ptr = std::dynamic_pointer_cast<ov::op::v0::Constant>(node);
-                        offset_to_constant_map.emplace(attr.bin_offset, const_ptr);
+                        add_constant(attr.bin_offset, const_ptr);
                     }
                 }
             }
@@ -96,11 +113,12 @@ private:
                     if (weightless_cache_attr != rt_info.end()) {
                         auto& attr = weightless_cache_attr->second.as<ov::WeightlessCacheAttribute>();
                         auto const_ptr = std::dynamic_pointer_cast<ov::op::v0::Constant>(node);
-                        offset_to_constant_map.emplace(attr.bin_offset, const_ptr);
+                        add_constant(attr.bin_offset, const_ptr);
                     }
-                } else if (const auto* ti = ov::as_type<const ov::op::v0::TensorIterator>(node.get())) {
-                    auto ti_body = ti->get_body();
-                    fill_offset_to_constant_map(ti_body);
+                } else if (const auto sub_graph_op = ov::as_type_ptr<const ov::op::util::MultiSubGraphOp>(node)) {
+                    for (size_t i = 0; i < sub_graph_op->get_internal_subgraphs_size(); i++) {
+                        fill_offset_to_constant_map(sub_graph_op->get_function(i));
+                    }
                 }
             }
         }

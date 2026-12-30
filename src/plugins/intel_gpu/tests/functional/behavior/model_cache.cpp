@@ -13,6 +13,7 @@
 
 #include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/file_utils.hpp"
+#include "common_test_utils/node_builders/constant.hpp"
 #include "common_test_utils/node_builders/convolution.hpp"
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "common_test_utils/subgraph_builders/read_concat_split_assign.hpp"
@@ -21,10 +22,18 @@
 #include "common_test_utils/subgraph_builders/weights_decompression_builders.hpp"
 #include "common_test_utils/test_common.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
+#include "openvino/op/add.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/convolution.hpp"
+#include "openvino/op/greater.hpp"
+#include "openvino/op/if.hpp"
+#include "openvino/op/less.hpp"
+#include "openvino/op/loop.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/reduce_max.hpp"
+#include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/relu.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/util/op_types.hpp"
@@ -287,6 +296,9 @@ void CheckWeightlessCacheAccuracy::run() {
 
     // Something went wrong if a new cache is created during the second run.
     ASSERT_EQ(first_mod_time, second_mod_time);
+    if (import_api != Import_API::IMPORT_EXPORT) {
+        ASSERT_TRUE(imported_model.get_property(ov::loaded_from_cache));
+    }
 
     auto orig_req = compiled_model.create_infer_request();
     auto new_req = imported_model.create_infer_request();
@@ -349,6 +361,50 @@ TEST_P(CheckWeightlessCacheAccuracy, SingleConcatWithConstant) {
 
 TEST_P(CheckWeightlessCacheAccuracy, TiWithLstmCell) {
     OV_ASSERT_NO_THROW(model = ov::test::utils::make_ti_with_lstm_cell(model_dtype));
+    OV_ASSERT_NO_THROW(run());
+}
+
+TEST_P(CheckWeightlessCacheAccuracy, LoopWithWeightsInBody) {
+    const ov::Shape shape{1, 32};
+    auto body_param = std::make_shared<ov::op::v0::Parameter>(model_dtype, shape);
+    auto matmul = std::make_shared<ov::op::v0::MatMul>(body_param, ov::test::utils::make_constant(model_dtype, ov::Shape{32, 32}), false, true);
+    // Keeps the values small enough for f16 after three iterations.
+    auto next = std::make_shared<ov::op::v1::Multiply>(matmul, ov::op::v0::Constant::create(model_dtype, ov::Shape{}, {1.f / 128}));
+    // Always true, but known only at runtime, so that the loop is not unrolled.
+    auto max = std::make_shared<ov::op::v1::ReduceMax>(next, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {0, 1}));
+    auto condition = std::make_shared<ov::op::v1::Less>(max, ov::op::v0::Constant::create(model_dtype, ov::Shape{}, {30000}));
+    auto body = std::make_shared<ov::Model>(ov::OutputVector{condition, next}, ov::ParameterVector{body_param});
+
+    auto param = std::make_shared<ov::op::v0::Parameter>(model_dtype, shape);
+    auto loop = std::make_shared<ov::op::v5::Loop>(ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {3}),
+                                                   ov::op::v0::Constant::create(ov::element::boolean, ov::Shape{}, {true}));
+    loop->set_function(body);
+    loop->set_special_body_ports({-1, 0});
+    loop->set_merged_input(body_param, param, next);
+    model = std::make_shared<ov::Model>(ov::OutputVector{loop->get_iter_value(next, -1)}, ov::ParameterVector{param});
+    OV_ASSERT_NO_THROW(run());
+}
+
+TEST_P(CheckWeightlessCacheAccuracy, IfWithWeightsInBodies) {
+    const ov::Shape shape{1, 32};
+    auto param = std::make_shared<ov::op::v0::Parameter>(model_dtype, shape);
+    auto sum = std::make_shared<ov::op::v1::ReduceSum>(param, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {0, 1}));
+    auto condition = std::make_shared<ov::op::v1::Greater>(sum, ov::op::v0::Constant::create(model_dtype, ov::Shape{}, {0}));
+
+    auto if_op = std::make_shared<ov::op::v8::If>(condition);
+    ov::ParameterVector body_params;
+    ov::ResultVector body_results;
+    for (int seed : {1, 2}) {
+        auto body_param = std::make_shared<ov::op::v0::Parameter>(model_dtype, shape);
+        auto weights = ov::test::utils::make_constant(model_dtype, ov::Shape{32, 32}, ov::test::utils::InputGenerateData(1, 9, 1000, seed));
+        auto matmul = std::make_shared<ov::op::v0::MatMul>(body_param, weights, false, true);
+        body_params.push_back(body_param);
+        body_results.push_back(std::make_shared<ov::op::v0::Result>(matmul));
+    }
+    if_op->set_then_body(std::make_shared<ov::Model>(ov::ResultVector{body_results[0]}, ov::ParameterVector{body_params[0]}));
+    if_op->set_else_body(std::make_shared<ov::Model>(ov::ResultVector{body_results[1]}, ov::ParameterVector{body_params[1]}));
+    if_op->set_input(param, body_params[0], body_params[1]);
+    model = std::make_shared<ov::Model>(ov::OutputVector{if_op->set_output(body_results[0], body_results[1])}, ov::ParameterVector{param});
     OV_ASSERT_NO_THROW(run());
 }
 
@@ -554,6 +610,76 @@ INSTANTIATE_TEST_SUITE_P(smoke_CheckWeightlessCacheAccuracyLowPrecision,
                                             ::testing::Values(ov::AnyMap{ov::cache_mode("OPTIMIZE_SIZE")},
                                                               ov::AnyMap{ov::enable_weightless("OFF"), ov::cache_mode("OPTIMIZE_SIZE")})),
                          CheckWeightlessCacheAccuracy::get_test_case_name);
+
+class CheckWeightlessCacheBodyOffsets : public ::testing::Test {
+protected:
+    static constexpr size_t size = 32;
+    const ov::Shape shape{1, size};
+    const std::string cache_dir = ov::test::utils::generateTestFilePrefix() + "_cache_dir";
+
+    void TearDown() override {
+        ov::test::utils::removeFilesWithExt(cache_dir, "blob");
+        ov::test::utils::removeFilesWithExt(cache_dir, "cl_cache");
+        ov::test::utils::removeDir(cache_dir);
+    }
+
+    std::shared_ptr<ov::Node> make_weights(float value, bool with_offset) {
+        auto weights = ov::op::v0::Constant::create(ov::element::f32, shape, std::vector<float>(size, value));
+        if (with_offset) {
+            weights->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
+                ov::WeightlessCacheAttribute(weights->get_byte_size(), 0, ov::element::f32);
+        }
+        return weights;
+    }
+
+    // x + top_weights, then multiplied by 2 if the sum of x is positive, by 3 otherwise
+    std::shared_ptr<ov::Model> make_model(bool top_offset) {
+        auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+        auto sum = std::make_shared<ov::op::v1::ReduceSum>(param, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {0, 1}));
+        auto condition = std::make_shared<ov::op::v1::Greater>(sum, ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {0}));
+        auto add = std::make_shared<ov::op::v1::Add>(param, make_weights(5.f, top_offset));
+
+        auto if_op = std::make_shared<ov::op::v8::If>(condition);
+        ov::ParameterVector body_params;
+        ov::ResultVector body_results;
+        for (float value : {2.f, 3.f}) {
+            body_params.push_back(std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape));
+            auto multiply = std::make_shared<ov::op::v1::Multiply>(body_params.back(), make_weights(value, true));
+            body_results.push_back(std::make_shared<ov::op::v0::Result>(multiply));
+        }
+        if_op->set_then_body(std::make_shared<ov::Model>(ov::ResultVector{body_results[0]}, ov::ParameterVector{body_params[0]}));
+        if_op->set_else_body(std::make_shared<ov::Model>(ov::ResultVector{body_results[1]}, ov::ParameterVector{body_params[1]}));
+        if_op->set_input(add, body_params[0], body_params[1]);
+        return std::make_shared<ov::Model>(ov::OutputVector{if_op->set_output(body_results[0], body_results[1])}, ov::ParameterVector{param});
+    }
+
+    void check(bool top_offset) {
+        auto core = ov::test::utils::PluginCache::get().core();
+        const auto model = make_model(top_offset);
+        const ov::AnyMap config{ov::cache_dir(cache_dir), ov::cache_mode(ov::CacheMode::OPTIMIZE_SIZE), ov::hint::inference_precision(ov::element::f32)};
+        for (const auto* step : {"compile", "import"}) {
+            auto request = core->compile_model(model, ov::test::utils::DEVICE_GPU, config).create_infer_request();
+            for (const auto& [value, expected] : {std::pair{1.f, 12.f}, std::pair{-1.f, 12.f}}) {
+                ov::Tensor input(ov::element::f32, shape);
+                std::fill_n(input.data<float>(), size, value);
+                request.set_input_tensor(input);
+                request.infer();
+                const auto* output = request.get_output_tensor().data<const float>();
+                EXPECT_EQ(std::vector<float>(output, output + size), std::vector<float>(size, expected)) << step << ", input " << value;
+            }
+        }
+    }
+};
+
+TEST_F(CheckWeightlessCacheBodyOffsets, smoke_SameOffsetInAllBodies) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    check(true);
+}
+
+TEST_F(CheckWeightlessCacheBodyOffsets, smoke_OffsetsInBodiesOnly) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    check(false);
+}
 
 TEST(smoke_CheckWeightlessCacheAccuracy, ConstantFoldingAttrPropagation) {
     const auto num_elements = 4;

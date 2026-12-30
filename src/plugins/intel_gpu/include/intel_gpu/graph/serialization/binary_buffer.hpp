@@ -23,6 +23,7 @@ class Model;
 namespace cldnn {
 
 struct memory;
+class WeightsMemory;
 
 class BinaryOutputBuffer : public OutputBuffer<BinaryOutputBuffer> {
 public:
@@ -162,6 +163,15 @@ public:
         return _model_reader(xml);
     }
 
+    // Share the source of weightless constants with nested program deserialization.
+    void set_weights_memory(std::shared_ptr<WeightsMemory> weights_memory) {
+        _weights_memory = std::move(weights_memory);
+    }
+
+    std::shared_ptr<WeightsMemory> get_weights_memory() const {
+        return _weights_memory;
+    }
+
 protected:
     void set_read_limit(size_t limit) {
         _read_limit = limit;
@@ -175,6 +185,7 @@ private:
     bool _is_encrypted;
     size_t _offset;
     std::function<std::shared_ptr<ov::Model>(const std::string&)> _model_reader;
+    std::shared_ptr<WeightsMemory> _weights_memory;
 };
 
 class EncryptedBinaryOutputBuffer : public BinaryOutputBuffer {
