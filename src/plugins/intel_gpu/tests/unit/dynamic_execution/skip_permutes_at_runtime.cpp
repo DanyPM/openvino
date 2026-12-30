@@ -15,6 +15,7 @@
 
 #include <cmath>
 #include <algorithm>
+#include <numeric>
 
 using namespace cldnn;
 using namespace ::tests;
@@ -80,6 +81,59 @@ INSTANTIATE_TEST_SUITE_P(smoke, skip_permute_at_runtime_test,
         { layout{ov::PartialShape{1, 1, 1, 1, 4, 1}, data_types::f16, format::bfwzyx}, {4, 5, 2, 3, 0, 1}, true, true },
         { layout{ov::PartialShape{1, 1, 1, 1, 4, 2}, data_types::f16, format::bfwzyx}, {4, 5, 2, 3, 0, 1}, true, true },
         { layout{ov::PartialShape{1, 1, 3, 1, 4, 2}, data_types::f16, format::bfwzyx}, {4, 5, 2, 3, 0, 1}, true, false },
+    }));
+
+struct skip_permute_format_params {
+    ov::PartialShape input_shape;
+    format::type permute_format;
+    std::vector<uint16_t> permute_order;
+    bool expected_skip;
+};
+
+class skip_permute_format_test : public testing::TestWithParam<skip_permute_format_params> {};
+
+TEST_P(skip_permute_format_test, output_values) {
+    const auto p = GetParam();
+    auto& engine = get_test_engine();
+    const auto rank = p.input_shape.size();
+    const auto default_format = format::get_default_format(rank);
+    topology topology(input_layout("input", layout{ov::PartialShape::dynamic(rank), data_types::f32, default_format}),
+                      reorder("reorder_input", input_info("input"), p.permute_format, data_types::f16),
+                      permute("permute", input_info("reorder_input"), p.permute_order),
+                      reorder("output", input_info("permute"), default_format, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+
+    network network(engine, topology, config);
+    auto input_mem = engine.allocate_memory({p.input_shape, data_types::f32, default_format});
+    std::vector<float> input(input_mem->count());
+    std::iota(input.begin(), input.end(), 1.f);
+    set_values(input_mem, input);
+    network.set_input_data("input", input_mem);
+    auto output_mem = network.execute().at("output").get_memory();
+
+    const auto permute_inst = network.get_primitive("permute");
+    ASSERT_EQ(permute_inst->get_impl_params()->get_input_layout(0).format, p.permute_format);
+    ASSERT_EQ(permute_inst->can_be_optimized(), p.expected_skip);
+
+    // The permute orders of the test keep the dims larger than 1 in their order, so the values keep theirs
+    mem_lock<float> output_ptr(output_mem, get_test_stream());
+    for (size_t i = 0; i < input.size(); ++i) {
+        ASSERT_EQ(output_ptr[i], input[i]) << "Mismatch at index " << i;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke, skip_permute_format_test,
+    testing::ValuesIn(std::vector<skip_permute_format_params> {
+        { ov::PartialShape{1, 64, 1}, format::b_fs_yx_fsv16, {0, 2, 1}, false },
+        { ov::PartialShape{1, 1, 64}, format::b_fs_yx_fsv16, {0, 2, 1}, false },
+        { ov::PartialShape{1, 64, 1, 1}, format::b_fs_yx_fsv32, {0, 2, 3, 1}, false },
+        { ov::PartialShape{1, 64, 1, 1, 1}, format::b_fs_zyx_fsv16, {0, 2, 3, 4, 1}, false },
+        { ov::PartialShape{1, 64, 1}, format::byxf, {0, 2, 1}, true },
+        { ov::PartialShape{1, 3, 1, 5}, format::byxf, {0, 2, 1, 3}, false },
+        { ov::PartialShape{1, 3, 1, 5}, format::bfyx, {0, 2, 1, 3}, true },
     }));
 
 TEST(skip_permute_at_runtime, dynamic_remote_output_does_not_alias_producer) {

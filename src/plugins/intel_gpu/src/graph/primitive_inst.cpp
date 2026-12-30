@@ -2399,8 +2399,16 @@ void primitive_inst::do_runtime_skip_permute() {
     auto desc = get_node().as<permute>().get_primitive();
     auto input_shape = _impl_params->get_input_layout(0).get_shape();
     const auto& permute_order = desc->permute_order;
+    // The buffer is reused as is: dims in the same order are also in the same order in memory only for the default format.
+    // The other simple formats need at most one dim larger than 1. Blocked formats align one of the dims.
+    const auto& input_format = _impl_params->get_input_layout(0).format;
+    const auto& output_format = _impl_params->get_output_layout().format;
+    const auto large_dims = std::count_if(input_shape.begin(), input_shape.end(), [](size_t dim) {
+        return dim > 1;
+    });
+    bool can_skip = (format::is_default_format(input_format) && format::is_default_format(output_format)) ||
+                    (format::is_simple_data_format(input_format) && format::is_simple_data_format(output_format) && large_dims <= 1);
     // Can skip if the transposed dim keeps the original order
-    bool can_skip = true;
     auto permute_dest = permute_order;
     for (size_t i = 0; i < permute_order.size(); ++i) {
         permute_dest[permute_order[i]] = static_cast<uint16_t>(i);
