@@ -156,4 +156,206 @@ INSTANTIATE_TEST_SUITE_P(smoke, strided_slice_test_four_inputs,
         },
     }));
 
+class strided_slice_test_runtime_bounds : public testing::TestWithParam<strided_slice_test_params> {};
+
+// Empty begin, end or strides data stands for an input whose values are known only at runtime.
+TEST_P(strided_slice_test_runtime_bounds, shape_infer) {
+    auto p = GetParam();
+
+    auto& engine = get_test_engine();
+
+    auto input_prim = std::make_shared<input_layout>("input", p.in_layout);
+    auto begin_prim = std::make_shared<input_layout>("begin", p.begin_layout);
+    auto end_prim = std::make_shared<input_layout>("end", p.end_layout);
+    auto strides_prim = std::make_shared<input_layout>("strides", p.strides_layout);
+    std::vector<input_info> inputs = {input_info("input"), input_info("begin"), input_info("end"), input_info("strides")};
+    auto strided_slice_prim = std::make_shared<strided_slice>("output",
+                                                              inputs,
+                                                              p.begin_data,
+                                                              p.end_data,
+                                                              p.strides_data,
+                                                              p.begin_mask,
+                                                              p.end_mask,
+                                                              p.new_axis_mask,
+                                                              p.shrink_axis_mask,
+                                                              p.ellipsis_mask,
+                                                              ov::Shape{});
+
+    cldnn::program prog(engine);
+
+    auto& input_node = prog.get_or_create(input_prim);
+    auto& begin_node = prog.get_or_create(begin_prim);
+    auto& end_node = prog.get_or_create(end_prim);
+    auto& strides_node = prog.get_or_create(strides_prim);
+    auto& strided_slice_node = prog.get_or_create(strided_slice_prim);
+    program_wrapper::add_connection(prog, input_node, strided_slice_node);
+    program_wrapper::add_connection(prog, begin_node, strided_slice_node);
+    program_wrapper::add_connection(prog, end_node, strided_slice_node);
+    program_wrapper::add_connection(prog, strides_node, strided_slice_node);
+    auto params = strided_slice_node.get_kernel_impl_params();
+    auto res = strided_slice_inst::calc_output_layouts<ov::PartialShape>(strided_slice_node, *params);
+
+    ASSERT_EQ(res.size(), 1);
+    ASSERT_EQ(res[0], p.expected_layout);
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         strided_slice_test_runtime_bounds,
+                         testing::ValuesIn(std::vector<strided_slice_test_params>{
+                             // Static dimensions after a dynamic one are kept
+                             {layout{ov::PartialShape{-1, -1, 4, 32}, data_types::f32, format::bfyx},
+                              layout{ov::PartialShape{2}, data_types::i64, format::bfyx},
+                              {0, 0},
+                              layout{ov::PartialShape{2}, data_types::i64, format::bfyx},
+                              {},
+                              layout{ov::PartialShape{2}, data_types::i64, format::bfyx},
+                              {1, 1},
+                              {1, 0},
+                              {1, 0},
+                              {},
+                              {},
+                              {},
+                              layout{ov::PartialShape{-1, -1, 4, 32}, data_types::f32, format::bfyx}},
+                             // Static dimensions on both sides of the sliced axis are kept
+                             {layout{ov::PartialShape{1, -1, 4, 32}, data_types::f32, format::bfyx},
+                              layout{ov::PartialShape{2}, data_types::i64, format::bfyx},
+                              {0, 0},
+                              layout{ov::PartialShape{2}, data_types::i64, format::bfyx},
+                              {},
+                              layout{ov::PartialShape{2}, data_types::i64, format::bfyx},
+                              {1, 1},
+                              {1, 0},
+                              {1, 0},
+                              {},
+                              {},
+                              {},
+                              layout{ov::PartialShape{1, -1, 4, 32}, data_types::f32, format::bfyx}},
+                             // A static dimension sliced with a runtime end becomes dynamic
+                             {layout{ov::PartialShape{8, -1, 4, 32}, data_types::f32, format::bfyx},
+                              layout{ov::PartialShape{2}, data_types::i64, format::bfyx},
+                              {0, 0},
+                              layout{ov::PartialShape{2}, data_types::i64, format::bfyx},
+                              {},
+                              layout{ov::PartialShape{2}, data_types::i64, format::bfyx},
+                              {1, 1},
+                              {0, 1},
+                              {0, 1},
+                              {},
+                              {},
+                              {},
+                              layout{ov::PartialShape{-1, -1, 4, 32}, data_types::f32, format::bfyx}},
+                             // Runtime strides make an axis dynamic even if begin and end are masked
+                             {layout{ov::PartialShape{-1, 8, 4, 32}, data_types::f32, format::bfyx},
+                              layout{ov::PartialShape{2}, data_types::i64, format::bfyx},
+                              {},
+                              layout{ov::PartialShape{2}, data_types::i64, format::bfyx},
+                              {},
+                              layout{ov::PartialShape{2}, data_types::i64, format::bfyx},
+                              {},
+                              {1, 1},
+                              {1, 1},
+                              {},
+                              {},
+                              {},
+                              layout{ov::PartialShape{-1, -1, 4, 32}, data_types::f32, format::bfyx}},
+                             // A new axis has size 1 and shifts the input dimensions
+                             {layout{ov::PartialShape{-1, 8, 4}, data_types::f32, format::bfyx},
+                              layout{ov::PartialShape{2}, data_types::i64, format::bfyx},
+                              {},
+                              layout{ov::PartialShape{2}, data_types::i64, format::bfyx},
+                              {},
+                              layout{ov::PartialShape{2}, data_types::i64, format::bfyx},
+                              {1, 1},
+                              {1, 1},
+                              {1, 0},
+                              {1, 0},
+                              {},
+                              {},
+                              layout{ov::PartialShape{1, -1, 8, 4}, data_types::f32, format::bfyx}},
+                             // A shrunk axis is removed and the dimensions after it are kept
+                             {layout{ov::PartialShape{-1, 8, 4, 32}, data_types::f32, format::bfyx},
+                              layout{ov::PartialShape{2}, data_types::i64, format::bfyx},
+                              {},
+                              layout{ov::PartialShape{2}, data_types::i64, format::bfyx},
+                              {},
+                              layout{ov::PartialShape{2}, data_types::i64, format::bfyx},
+                              {1, 1},
+                              {1, 0},
+                              {1, 0},
+                              {},
+                              {0, 1},
+                              {},
+                              layout{ov::PartialShape{-1, 4, 32}, data_types::f32, format::bfyx}},
+                             // The dimensions hidden under an ellipsis are kept and the sliced last axis is dynamic
+                             {layout{ov::PartialShape{-1, 8, 4, 32}, data_types::f32, format::bfyx},
+                              layout{ov::PartialShape{2}, data_types::i64, format::bfyx},
+                              {},
+                              layout{ov::PartialShape{2}, data_types::i64, format::bfyx},
+                              {},
+                              layout{ov::PartialShape{2}, data_types::i64, format::bfyx},
+                              {1, 1},
+                              {0, 0},
+                              {0, 0},
+                              {},
+                              {},
+                              {1, 0},
+                              layout{ov::PartialShape{-1, 8, 4, -1}, data_types::f32, format::bfyx}},
+                             // A new axis after an ellipsis is placed last if begin is constant
+                             {layout{ov::PartialShape{-1, 8, 4}, data_types::f32, format::bfyx},
+                              layout{ov::PartialShape{2}, data_types::i64, format::bfyx},
+                              {0, 0},
+                              layout{ov::PartialShape{2}, data_types::i64, format::bfyx},
+                              {},
+                              layout{ov::PartialShape{2}, data_types::i64, format::bfyx},
+                              {1, 1},
+                              {0, 0},
+                              {0, 0},
+                              {0, 1},
+                              {},
+                              {1, 0},
+                              layout{ov::PartialShape{-1, 8, 4, 1}, data_types::f32, format::bfyx}},
+                             // A new axis after an ellipsis is placed last with a runtime begin too
+                             {layout{ov::PartialShape{-1, 8, 4}, data_types::f32, format::bfyx},
+                              layout{ov::PartialShape{2}, data_types::i64, format::bfyx},
+                              {},
+                              layout{ov::PartialShape{2}, data_types::i64, format::bfyx},
+                              {},
+                              layout{ov::PartialShape{2}, data_types::i64, format::bfyx},
+                              {1, 1},
+                              {0, 0},
+                              {0, 0},
+                              {0, 1},
+                              {},
+                              {1, 0},
+                              layout{ov::PartialShape{-1, 8, 4, 1}, data_types::f32, format::bfyx}},
+                             // An unknown number of sliced axes leaves only the rank known
+                             {layout{ov::PartialShape{2, -1, 4}, data_types::f32, format::bfyx},
+                              layout{ov::PartialShape{-1}, data_types::i64, format::bfyx},
+                              {},
+                              layout{ov::PartialShape{-1}, data_types::i64, format::bfyx},
+                              {},
+                              layout{ov::PartialShape{-1}, data_types::i64, format::bfyx},
+                              {},
+                              {},
+                              {},
+                              {},
+                              {},
+                              {},
+                              layout{ov::PartialShape{-1, -1, -1}, data_types::f32, format::bfyx}},
+                             // A static input leaves only the rank known
+                             {layout{ov::PartialShape{4, 8}, data_types::f32, format::bfyx},
+                              layout{ov::PartialShape{1}, data_types::i64, format::bfyx},
+                              {},
+                              layout{ov::PartialShape{1}, data_types::i64, format::bfyx},
+                              {},
+                              layout{ov::PartialShape{1}, data_types::i64, format::bfyx},
+                              {1},
+                              {0},
+                              {0},
+                              {},
+                              {1},
+                              {},
+                              layout{ov::PartialShape{-1}, data_types::f32, format::bfyx}},
+                         }));
+
 }  // shape_infer_tests

@@ -5,6 +5,7 @@
 #include "strided_slice_inst.h"
 #include "primitive_type_base.h"
 #include "json_object.h"
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,15 @@ layout strided_slice_inst::calc_output_layout(strided_slice_node const& node, ke
     }
     auto out_size = cldnn::tensor(output_format, dims_converted);
     return layout{input_layout.data_type, output_format, out_size};
+}
+
+// The strides, or an empty vector if they are not known yet
+static std::vector<int64_t> get_strides(const kernel_impl_params& impl_param, const std::vector<int64_t>& strides_data) {
+    const auto strides_mem = impl_param.memory_deps.find(3);
+    if (!strides_data.empty() || strides_mem == impl_param.memory_deps.end()) {
+        return strides_data;
+    }
+    return read_vector<int64_t>(strides_mem->second, impl_param.get_stream());
 }
 
 template<typename ShapeType>
@@ -65,38 +75,48 @@ std::vector<layout> strided_slice_inst::calc_output_layouts(strided_slice_node c
         }
 
         auto output_shape = ov::PartialShape::dynamic(output_len);
-        if (input0_layout.is_dynamic()) {
-            // Fill with static shape until it finds dynamic while scaling output shape size based on the attributes
-            //    1) new_axis_mask    : increase by the number of bits in new_axis_mask.
-            //    2) shrink_axis_mask : decrease by the number of bits in shrink_mask.
-            //
-            // Notice :
-            //     According to op implementation,
-            //     new_axis_mask has higher priority than shrink_axis_mask,
-            //     so that in case where bits of new_axis_mask is at the same position to that of shrink_axis_mask,
-            //     the bits of shrink_axis_mask are ignored.
-            //
-            // To-Do :
-            //    1) Consider the case where ellipsis_mask is enabled.
-            //    2) Consider each combination of new_axis_mask, shrink_axis_mask and ellipsis_mask.
-            size_t output_idx = 0;
-            size_t input_idx = 0;
-            for (size_t i = 0; i < output_len; i++) {
-                if (num_of_new_axis_bit && desc->new_axis_mask[i]) {
-                    output_shape[output_idx++] = {1};
-                    continue;
-                }
-                if (num_of_shrink_axis_bit && desc->shrink_axis_mask[i]) {
-                    continue;
-                }
+        // Number of entries of begin, end, strides and of the masks that apply to them
+        const auto entries_shape =
+            begin_data.empty() ? impl_param.get_input_layout(1).get_partial_shape() : ov::PartialShape{static_cast<int64_t>(begin_data.size())};
+        if (input0_layout.is_dynamic() && entries_shape.is_static() && entries_shape.size() == 1) {
+            const auto strides = get_strides(impl_param, strides_data);
+            const auto entries_num = static_cast<size_t>(entries_shape[0].get_length());
+            const auto is_set = [](const std::vector<int64_t>& mask, size_t i) {
+                return i < mask.size() && mask[i] != 0;
+            };
+            // An upper bound is not kept: a bounded layout is allocated at its maximum size.
+            const auto keep_static = [](const ov::Dimension& dim) {
+                return dim.is_static() ? dim : ov::Dimension::dynamic();
+            };
 
-                if (input0_pshape[input_idx].is_static()) {
-                    output_shape[output_idx++] = input0_pshape[input_idx];
+            // Only the dimensions that the operation does not slice are known.
+            // new_axis_mask has higher priority than shrink_axis_mask at the same position.
+            std::vector<ov::Dimension> dims;
+            size_t input_idx = 0;
+            for (size_t i = 0; i < entries_num; i++) {
+                if (is_set(desc->ellipsis_mask, i)) {
+                    size_t following_axes = 0;
+                    for (size_t k = i + 1; k < entries_num; k++) {
+                        following_axes += is_set(desc->new_axis_mask, k) ? 0 : 1;
+                    }
+                    for (; input_idx + following_axes < input0_len; input_idx++) {
+                        dims.push_back(keep_static(input0_pshape[input_idx]));
+                    }
+                } else if (is_set(desc->new_axis_mask, i)) {
+                    dims.emplace_back(1);
+                } else if (input_idx < input0_len) {
+                    const bool whole_axis = is_set(desc->begin_mask, i) && is_set(desc->end_mask, i) && i < strides.size() && std::abs(strides[i]) == 1;
+                    if (!is_set(desc->shrink_axis_mask, i)) {
+                        dims.push_back(whole_axis ? keep_static(input0_pshape[input_idx]) : ov::Dimension::dynamic());
+                    }
                     input_idx++;
-                } else {
-                    break;
                 }
             }
+            for (; input_idx < input0_len; input_idx++) {
+                dims.push_back(keep_static(input0_pshape[input_idx]));
+            }
+            output_shape = ov::PartialShape(dims);
+            output_len = dims.size();
         }
 
         return { layout{output_shape, input0_layout.data_type, format::get_default_format(output_len)} };
