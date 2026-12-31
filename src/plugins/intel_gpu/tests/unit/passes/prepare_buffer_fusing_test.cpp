@@ -4257,3 +4257,187 @@ TEST(prepare_buffer_fusing, crop_dynamic_split_form_explicit_axis_stays_in_place
         }
     }
 }
+
+// One input of a concat is also read by a second branch, either through a rank-changing reorder and reshape or directly.
+// The optimized out reorder has no padding, so its input can't be a padded slot of an in-place concat. A direct reader accepts one.
+static void test_concat_input_with_second_reader(size_t reader_idx, bool with_reorder) {
+    auto& engine = get_test_engine();
+    const auto in_layout = layout{ov::PartialShape{2, 12, 2, 4}, data_types::f32, format::bfyx};
+    const auto view_layout = layout{ov::PartialShape{2, 3, 4, 2, 4}, data_types::f32, format::bfzyx};
+    const auto concat_layout = layout{ov::PartialShape{2, 24, 2, 4}, data_types::f32, format::bfyx};
+    const auto reader_layout = with_reorder ? view_layout : in_layout;
+    const std::string producer = reader_idx == 0 ? "producer0" : "producer1";
+
+    topology topology;
+    topology.add(input_layout("input0", in_layout));
+    topology.add(input_layout("input1", in_layout));
+    topology.add(input_layout("reader_peer", reader_layout));
+    topology.add(input_layout("concat_peer", concat_layout));
+    topology.add(activation("producer0", input_info("input0"), activation_func::linear, activation_additional_params{2.f, 0.f}));
+    topology.add(activation("producer1", input_info("input1"), activation_func::linear, activation_additional_params{2.f, 0.f}));
+    if (with_reorder) {
+        topology.add(reorder("reorder", input_info(producer), view_layout));
+        topology.add(reshape("reshape", input_info("reorder"), view_layout.get_tensor()));
+    }
+    topology.add(eltwise("reader", input_info(with_reorder ? "reshape" : producer), input_info("reader_peer"), eltwise_mode::sum));
+    topology.add(concatenation("concat", {input_info("producer0"), input_info("producer1")}, 1));
+    topology.add(eltwise("concat_reader", input_info("concat"), input_info("concat_peer"), eltwise_mode::sum));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network net(engine, topology, config);
+
+    const size_t input_size = in_layout.count();
+    std::vector<std::vector<float>> in_data(2, std::vector<float>(input_size));
+    for (size_t i = 0; i < input_size; ++i) {
+        in_data[0][i] = static_cast<float>(i + 1);
+        in_data[1][i] = static_cast<float>(i + 1001);
+    }
+    for (size_t i = 0; i < 2; ++i) {
+        auto mem = engine.allocate_memory(in_layout);
+        set_values(mem, in_data[i]);
+        net.set_input_data("input" + std::to_string(i), mem);
+    }
+    auto reader_peer = engine.allocate_memory(reader_layout);
+    set_values(reader_peer, std::vector<float>(input_size, 0.5f));
+    net.set_input_data("reader_peer", reader_peer);
+    auto concat_peer = engine.allocate_memory(concat_layout);
+    set_values(concat_peer, std::vector<float>(2 * input_size, 0.5f));
+    net.set_input_data("concat_peer", concat_peer);
+
+    auto outputs = net.execute();
+
+    if (with_reorder) {
+        ASSERT_TRUE(net.get_primitive("reorder")->can_be_optimized());
+    }
+    EXPECT_EQ(net.get_primitive("concat")->can_be_optimized(), !with_reorder);
+
+    cldnn::mem_lock<float> reader_ptr(outputs.at("reader").get_memory(), get_test_stream());
+    ASSERT_EQ(reader_ptr.size(), input_size);
+    for (size_t i = 0; i < input_size; ++i) {
+        ASSERT_EQ(reader_ptr[i], 2.f * in_data[reader_idx][i] + 0.5f) << "i = " << i;
+    }
+
+    cldnn::mem_lock<float> concat_ptr(outputs.at("concat_reader").get_memory(), get_test_stream());
+    ASSERT_EQ(concat_ptr.size(), 2 * input_size);
+    const size_t batch_size = input_size / 2;
+    for (size_t i = 0; i < 2 * input_size; ++i) {
+        const size_t batch = i / (2 * batch_size);
+        const size_t offset = i % (2 * batch_size);
+        const auto& expected = in_data[offset / batch_size];
+        ASSERT_EQ(concat_ptr[i], 2.f * expected[batch * batch_size + offset % batch_size] + 0.5f) << "i = " << i;
+    }
+}
+
+TEST(prepare_buffer_fusing, concat_not_in_place_when_first_input_has_optimized_reorder) {
+    test_concat_input_with_second_reader(0, true);
+}
+
+TEST(prepare_buffer_fusing, concat_not_in_place_when_second_input_has_optimized_reorder) {
+    test_concat_input_with_second_reader(1, true);
+}
+
+TEST(prepare_buffer_fusing, in_place_concat_with_direct_second_reader) {
+    test_concat_input_with_second_reader(1, false);
+}
+
+#ifdef ENABLE_ONEDNN_FOR_GPU
+// One NHWC input of a concat is also read by a permute to NCHW placed before a oneDNN convolution. The convolution reads byxf, so the
+// permute is optimized out, unless the convolution has a second user. The weights are an identity: the convolution returns its input.
+static void test_concat_input_with_permute_reader(size_t reader_idx, bool optimized_permute) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "oneDNN convolutions are only used on devices with immad support";
+    }
+
+    const size_t batch = 2, height = 3, width = 2, features = 16;
+    const auto in_layout = layout{ov::PartialShape{2, 3, 2, 16}, data_types::f16, format::bfyx};
+    const auto concat_layout = layout{ov::PartialShape{2, 6, 2, 16}, data_types::f16, format::bfyx};
+
+    auto weights = engine.allocate_memory(layout{ov::PartialShape{16, 16, 1, 1}, data_types::f16, format::bfyx});
+    std::vector<ov::float16> weights_data(features * features, ov::float16(0.f));
+    for (size_t i = 0; i < features; ++i) {
+        weights_data[i * features + i] = ov::float16(1.f);
+    }
+    set_values(weights, weights_data);
+
+    topology topology;
+    topology.add(input_layout("input0", in_layout));
+    topology.add(input_layout("input1", in_layout));
+    topology.add(input_layout("concat_peer", concat_layout));
+    topology.add(data("weights", weights));
+    topology.add(activation("producer0", input_info("input0"), activation_func::linear, activation_additional_params{2.f, 0.f}));
+    topology.add(activation("producer1", input_info("input1"), activation_func::linear, activation_additional_params{2.f, 0.f}));
+    topology.add(permute("permute", input_info(reader_idx == 0 ? "producer0" : "producer1"), {0, 3, 1, 2}));
+    topology.add(convolution("conv", input_info("permute"), "weights", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false));
+    topology.add(reorder("conv_output", input_info("conv"), format::bfyx, data_types::f32));
+    if (!optimized_permute) {
+        topology.add(reorder("conv_second_output", input_info("conv"), format::bfyx, data_types::f16));
+    }
+    topology.add(concatenation("concat", {input_info("producer0"), input_info("producer1")}, 1));
+    topology.add(eltwise("concat_reader", input_info("concat"), input_info("concat_peer"), eltwise_mode::sum));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    ov::intel_gpu::ImplementationDesc conv_impl = {format::byxf, "", impl_types::onednn};
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"conv", conv_impl}}));
+    network net(engine, topology, config);
+
+    const size_t input_size = in_layout.count();
+    std::vector<std::vector<float>> expected(2, std::vector<float>(input_size));
+    for (size_t i = 0; i < 2; ++i) {
+        std::vector<ov::float16> values(input_size);
+        for (size_t j = 0; j < input_size; ++j) {
+            const auto value = static_cast<float>(i * input_size + j + 1);
+            values[j] = ov::float16(value);
+            expected[i][j] = 2.f * value;
+        }
+        auto mem = engine.allocate_memory(in_layout);
+        set_values(mem, values);
+        net.set_input_data("input" + std::to_string(i), mem);
+    }
+    auto concat_peer = engine.allocate_memory(concat_layout);
+    set_values(concat_peer, std::vector<ov::float16>(2 * input_size, ov::float16(1.f)));
+    net.set_input_data("concat_peer", concat_peer);
+
+    auto outputs = net.execute();
+
+    ASSERT_EQ(net.get_primitive("permute")->can_be_optimized(), optimized_permute);
+    EXPECT_EQ(net.get_primitive("concat")->can_be_optimized(), !optimized_permute);
+
+    cldnn::mem_lock<float> conv_ptr(outputs.at("conv_output").get_memory(), get_test_stream());
+    ASSERT_EQ(conv_ptr.size(), input_size);
+    size_t out_idx = 0;
+    for (size_t b = 0; b < batch; ++b) {
+        for (size_t c = 0; c < features; ++c) {
+            for (size_t h = 0; h < height; ++h) {
+                for (size_t w = 0; w < width; ++w, ++out_idx) {
+                    const auto in_idx = ((b * height + h) * width + w) * features + c;
+                    ASSERT_EQ(conv_ptr[out_idx], expected[reader_idx][in_idx]) << "b = " << b << ", c = " << c << ", h = " << h << ", w = " << w;
+                }
+            }
+        }
+    }
+
+    cldnn::mem_lock<ov::float16> concat_ptr(outputs.at("concat_reader").get_memory(), get_test_stream());
+    ASSERT_EQ(concat_ptr.size(), 2 * input_size);
+    const size_t item_size = input_size / batch;
+    for (size_t i = 0; i < 2 * input_size; ++i) {
+        const size_t item = i / item_size;
+        ASSERT_EQ(static_cast<float>(concat_ptr[i]), expected[item % 2][(item / 2) * item_size + i % item_size] + 1.f) << "i = " << i;
+    }
+}
+
+TEST(prepare_buffer_fusing, concat_not_in_place_when_first_input_has_optimized_permute) {
+    test_concat_input_with_permute_reader(0, true);
+}
+
+TEST(prepare_buffer_fusing, concat_not_in_place_when_second_input_has_optimized_permute) {
+    test_concat_input_with_permute_reader(1, true);
+}
+
+TEST(prepare_buffer_fusing, in_place_concat_when_input_has_executed_permute) {
+    test_concat_input_with_permute_reader(1, false);
+}
+#endif  // ENABLE_ONEDNN_FOR_GPU

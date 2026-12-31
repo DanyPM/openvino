@@ -208,6 +208,11 @@ bool concat_in_place_optimization::match(const program_node& concat_node,
             if (user->is_type<concatenation>()) {
                 concat_users += 1;
             }
+            // An optimized out reorder or permute exposes the buffer of the input through its own layout. This layout does not receive
+            // the padding that an in-place concat adds to the input.
+            if ((user->is_type<reorder>() || user->is_type<permute>()) && user->can_be_optimized()) {
+                return false;
+            }
         }
 
         // If input is used by more than one concatenation then they may require different paddings.
